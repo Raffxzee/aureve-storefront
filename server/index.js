@@ -10,6 +10,12 @@ import express from 'express'
 import rateLimit from 'express-rate-limit'
 import multer from 'multer'
 import nodemailer from 'nodemailer'
+import {
+  mapMidtransTransactionStatus,
+  parseMidtransGrossAmount,
+  validateMidtransServerKey,
+  verifyMidtransSignature,
+} from './midtrans.js'
 
 const envFilePath = fileURLToPath(new URL('../.env', import.meta.url))
 if (process.env.NODE_ENV !== 'test' && typeof process.loadEnvFile === 'function' && existsSync(envFilePath)) {
@@ -29,8 +35,12 @@ const smtpUser = process.env.SMTP_USER?.trim()
 const smtpPassword = process.env.SMTP_PASSWORD
 const mailFrom = process.env.MAIL_FROM?.trim()
 const appBaseUrl = process.env.APP_BASE_URL?.trim().replace(/\/+$/, '')
+const midtransServerKey = process.env.MIDTRANS_SERVER_KEY?.trim() || ''
+const midtransSignatureSecretKey = process.env.MIDTRANS_SIGNATURE_SECRET_KEY?.trim() || ''
+const midtransIsProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true'
 const orderReservationMinutes = Number(process.env.ORDER_RESERVATION_MINUTES || 45)
 const dummyPasswordHash = bcrypt.hashSync('aureve-invalid-password', 12)
+validateMidtransServerKey(midtransServerKey, midtransIsProduction)
 const appBaseUrlIsHttps = (() => {
   try {
     return new URL(appBaseUrl).protocol === 'https:'
@@ -138,6 +148,9 @@ database.exec(`
     tracking_url TEXT,
     payment_method TEXT NOT NULL,
     payment_status TEXT NOT NULL,
+    midtrans_order_id TEXT,
+    midtrans_gross_amount INTEGER,
+    midtrans_redirect_url TEXT,
     fulfillment_status TEXT NOT NULL DEFAULT 'processing',
     reservation_expires_at INTEGER,
     checkout_ip TEXT,
@@ -268,6 +281,15 @@ if (!orderColumns.some((column) => column.name === 'customer_email')) {
       ON orders(customer_email, payment_status, fulfillment_status)
   `)
 }
+if (!orderColumns.some((column) => column.name === 'midtrans_order_id')) {
+  database.exec('ALTER TABLE orders ADD COLUMN midtrans_order_id TEXT')
+}
+if (!orderColumns.some((column) => column.name === 'midtrans_gross_amount')) {
+  database.exec('ALTER TABLE orders ADD COLUMN midtrans_gross_amount INTEGER')
+}
+if (!orderColumns.some((column) => column.name === 'midtrans_redirect_url')) {
+  database.exec('ALTER TABLE orders ADD COLUMN midtrans_redirect_url TEXT')
+}
 const orderUserColumn = database.pragma('table_info(orders)').find((column) => column.name === 'user_id')
 if (orderUserColumn?.notnull) {
   database.pragma('foreign_keys = OFF')
@@ -288,6 +310,9 @@ if (orderUserColumn?.notnull) {
           tracking_url TEXT,
           payment_method TEXT NOT NULL,
           payment_status TEXT NOT NULL,
+          midtrans_order_id TEXT,
+          midtrans_gross_amount INTEGER,
+          midtrans_redirect_url TEXT,
           fulfillment_status TEXT NOT NULL DEFAULT 'processing',
           reservation_expires_at INTEGER,
           checkout_ip TEXT,
@@ -297,11 +322,13 @@ if (orderUserColumn?.notnull) {
         INSERT INTO orders_guest_checkout (
           id, order_number, user_id, subtotal, shipping, total, shipping_method,
           shipping_address, shipping_carrier, tracking_number, tracking_url,
-          payment_method, payment_status, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
+          payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
+          fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         )
         SELECT id, order_number, user_id, subtotal, shipping, total, shipping_method,
           shipping_address, shipping_carrier, tracking_number, tracking_url,
-          payment_method, payment_status, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
+          payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
+          fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         FROM orders;
         DROP TABLE orders;
         ALTER TABLE orders_guest_checkout RENAME TO orders;
@@ -318,6 +345,8 @@ database.exec(`
     ON orders(payment_status, fulfillment_status, reservation_expires_at);
   CREATE INDEX IF NOT EXISTS orders_checkout_ip_idx
     ON orders(checkout_ip, payment_status, fulfillment_status);
+  CREATE UNIQUE INDEX IF NOT EXISTS orders_midtrans_order_id_idx
+    ON orders(midtrans_order_id) WHERE midtrans_order_id IS NOT NULL;
 `)
 
 const seedProducts = [
@@ -761,7 +790,95 @@ function isSecureTrackingUrl(value) {
   }
 }
 
+async function createMidtransSnapTransaction(transaction) {
+  const apiUrl = midtransIsProduction
+    ? 'https://app.midtrans.com/snap/v1/transactions'
+    : 'https://app.sandbox.midtrans.com/snap/v1/transactions'
+  const apiOrigin = new URL(apiUrl).origin
+  const response = await fetch(apiUrl, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Authorization: `Basic ${Buffer.from(`${midtransServerKey}:`).toString('base64')}`,
+    },
+    body: JSON.stringify(transaction),
+  })
+  const result = await response.json()
+  if (!response.ok || typeof result.token !== 'string' || typeof result.redirect_url !== 'string') {
+    throw new Error('Midtrans Snap could not create a payment session.')
+  }
+  const redirectUrl = new URL(result.redirect_url)
+  if (redirectUrl.protocol !== 'https:' || redirectUrl.origin !== apiOrigin) {
+    throw new Error('Midtrans Snap returned an invalid redirect URL.')
+  }
+  return result.redirect_url
+}
+
 app.get('/api/health', (_request, response) => response.json({ status: 'ok' }))
+
+app.post('/api/payments/webhook', (request, response) => {
+  if (!midtransSignatureSecretKey) {
+    return response.status(503).json({ error: 'Midtrans webhook signature verification is not configured.' })
+  }
+  const notification = request.body
+  if (!verifyMidtransSignature(notification, midtransSignatureSecretKey)) {
+    return response.status(403).json({ error: 'Invalid Midtrans notification signature.' })
+  }
+  if (typeof notification.transaction_status !== 'string') {
+    return response.status(400).json({ error: 'Midtrans notification is missing a transaction status.' })
+  }
+  const order = database.prepare(`
+    SELECT id, total, payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
+      midtrans_gross_amount AS midtransGrossAmount
+    FROM orders WHERE midtrans_order_id = ? AND payment_method = 'midtrans'
+  `).get(notification.order_id)
+  if (!order) return response.status(404).json({ error: 'Midtrans order was not found.' })
+  const grossAmount = parseMidtransGrossAmount(notification.gross_amount)
+  if (grossAmount === null || grossAmount !== order.total || grossAmount !== order.midtransGrossAmount) {
+    return response.status(400).json({ error: 'Midtrans amount does not match the order total.' })
+  }
+
+  const paymentStatus = mapMidtransTransactionStatus(notification.transaction_status, notification.fraud_status)
+  if (paymentStatus === 'pending') return response.status(200).json({ success: true })
+  database.transaction(() => {
+    const currentOrder = database.prepare(`
+      SELECT id, payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus
+      FROM orders WHERE id = ?
+    `).get(order.id)
+    if (!currentOrder) return
+    if (paymentStatus === 'paid') {
+      if (currentOrder.paymentStatus === 'paid') return
+      const updated = database.prepare(`
+        UPDATE orders SET payment_status = 'paid'
+        WHERE id = ? AND payment_status != 'paid'
+      `).run(order.id)
+      if (!updated.changes) return
+    } else {
+      const updated = database.prepare(`
+        UPDATE orders SET payment_status = 'failed', fulfillment_status = 'cancelled'
+        WHERE id = ? AND payment_status = 'pending' AND fulfillment_status = 'processing'
+      `).run(order.id)
+      if (!updated.changes) return
+      const items = database.prepare(
+        'SELECT product_id AS productId, size, quantity FROM order_items WHERE order_id = ?'
+      ).all(order.id)
+      const restoreStock = database.prepare(`
+        UPDATE product_inventory SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP
+        WHERE product_id = ? AND size = ?
+      `)
+      for (const item of items) {
+        restoreStock.run(item.quantity, item.productId, item.size)
+      }
+    }
+    recordSystemAudit('system', 'payment_status_changed', 'order', order.id, {
+      provider: 'midtrans',
+      from: currentOrder.paymentStatus,
+      to: paymentStatus,
+    })
+  })()
+  response.status(200).json({ success: true })
+})
 
 app.get('/api/settings/contact', (_request, response) => {
   const row = database.prepare('SELECT setting_value FROM site_settings WHERE setting_key = ?').get('contact')
@@ -995,7 +1112,11 @@ app.post('/api/admin/auth/logout', (request, response) => {
   response.json({ success: true })
 })
 
-app.post('/api/checkout', checkoutLimiter, (request, response) => {
+const asyncRoute = (handler) => (request, response, next) => {
+  Promise.resolve(handler(request, response, next)).catch(next)
+}
+
+app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) => {
   const token = request.cookies[sessionCookie]
   const sessionUser = token ? getUserForSession.get(hashToken(token), Date.now()) : null
   const checkoutUser = sessionUser?.role === 'customer' ? sessionUser : null
@@ -1018,7 +1139,13 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
   const requestedQuantity = items.reduce((sum, item) => sum + (typeof item?.quantity === 'number' ? item.quantity : 0), 0)
   if (requestedQuantity > 20) return response.status(400).json({ error: 'An order can reserve at most 20 units.' })
   if (!['standard', 'express'].includes(shippingMethod)) return response.status(400).json({ error: 'Choose a valid shipping method.' })
-  if (paymentMethod !== 'sandbox') return response.status(400).json({ error: 'Only sandbox payment is currently available.' })
+  if (!['sandbox', 'midtrans'].includes(paymentMethod)) return response.status(400).json({ error: 'Choose a valid payment method.' })
+  if (paymentMethod === 'midtrans' && !midtransServerKey) {
+    return response.status(503).json({ error: 'Midtrans payments are not configured. Set MIDTRANS_SERVER_KEY to enable them.' })
+  }
+  if (paymentMethod === 'midtrans' && !midtransSignatureSecretKey) {
+    return response.status(503).json({ error: 'Midtrans payments are not configured. Set MIDTRANS_SIGNATURE_SECRET_KEY to enable them.' })
+  }
 
   const requestedItems = []
   for (const item of items) {
@@ -1063,13 +1190,18 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
   const getExistingCheckout = () => database.prepare(`
     SELECT orders.id, orders.order_number AS orderNumber, orders.subtotal, orders.shipping, orders.total,
       orders.currency_code AS currencyCode, orders.payment_status AS paymentStatus,
-      orders.shipping_method AS shippingMethod, checkout_idempotency.request_fingerprint AS requestFingerprint
+      orders.shipping_method AS shippingMethod, orders.payment_method AS paymentMethod,
+      orders.midtrans_redirect_url AS midtransRedirectUrl,
+      checkout_idempotency.request_fingerprint AS requestFingerprint
     FROM checkout_idempotency JOIN orders ON orders.id = checkout_idempotency.order_id
     WHERE checkout_idempotency.key_hash = ?
   `).get(idempotencyKeyHash)
   const sendExistingCheckout = (existing) => {
     if (existing.requestFingerprint !== requestFingerprint) {
       return response.status(409).json({ error: 'This checkout key was already used for different order details. Start checkout again.' })
+    }
+    if (existing.paymentMethod === 'midtrans' && !existing.midtransRedirectUrl) {
+      return response.status(409).json({ error: 'The Midtrans payment session is still initializing. Try again shortly.' })
     }
     const remainingStock = database.prepare(`
       SELECT order_items.product_id AS productId, order_items.size, product_inventory.quantity
@@ -1089,7 +1221,9 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
         shippingMethod: existing.shippingMethod,
       },
       remainingStock,
-      payment: { mode: 'sandbox', charged: false },
+      payment: existing.paymentMethod === 'midtrans'
+        ? { mode: 'midtrans', redirect_url: existing.midtransRedirectUrl }
+        : { mode: 'sandbox', charged: false },
     })
   }
   const existingCheckout = getExistingCheckout()
@@ -1129,7 +1263,7 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
   if (!Number.isSafeInteger(total)) {
     return response.status(400).json({ error: 'The order total is outside the supported range.' })
   }
-  const orderNumber = `AUR-${randomBytes(4).toString('hex').toUpperCase()}`
+  const orderNumber = `AUR-${randomBytes(paymentMethod === 'midtrans' ? 16 : 4).toString('hex').toUpperCase()}`
   const createOrder = database.transaction(() => {
     const alreadyCreated = getExistingCheckout()
     if (alreadyCreated) {
@@ -1152,10 +1286,31 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
       }
     }
     const reservationExpiresAt = Date.now() + (orderReservationMinutes * 60 * 1000)
+    const initialPaymentStatus = paymentMethod === 'midtrans' ? 'pending' : 'sandbox_pending'
+    const midtransOrderId = paymentMethod === 'midtrans' ? orderNumber : null
+    const midtransGrossAmount = paymentMethod === 'midtrans' ? total : null
     const result = database.prepare(`
-      INSERT INTO orders (order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address, payment_method, payment_status, reservation_expires_at, checkout_ip, customer_email, currency_code)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
-    `).run(orderNumber, checkoutUser?.id ?? null, subtotal, shipping, total, shippingMethod, JSON.stringify(normalizedAddress), paymentMethod, 'sandbox_pending', reservationExpiresAt, request.ip, normalizedAddress.email)
+      INSERT INTO orders (
+        order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
+        payment_method, payment_status, midtrans_order_id, midtrans_gross_amount,
+        reservation_expires_at, checkout_ip, customer_email, currency_code
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
+    `).run(
+      orderNumber,
+      checkoutUser?.id ?? null,
+      subtotal,
+      shipping,
+      total,
+      shippingMethod,
+      JSON.stringify(normalizedAddress),
+      paymentMethod,
+      initialPaymentStatus,
+      midtransOrderId,
+      midtransGrossAmount,
+      reservationExpiresAt,
+      request.ip,
+      normalizedAddress.email,
+    )
     const insertItem = database.prepare(`
       INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -1187,7 +1342,7 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
         shipping,
         total,
         currencyCode: 'IDR',
-        paymentStatus: 'sandbox_pending',
+        paymentStatus: initialPaymentStatus,
         shippingMethod,
         reservationExpiresAt,
       },
@@ -1197,12 +1352,69 @@ app.post('/api/checkout', checkoutLimiter, (request, response) => {
 
   const createdOrder = createOrder()
   if (createdOrder.existingOrder) return sendExistingCheckout(createdOrder.order)
+  if (paymentMethod === 'midtrans') {
+    const itemDetails = normalizedItems.map((item) => ({
+      id: String(item.id),
+      price: item.product.price,
+      quantity: item.quantity,
+      name: item.product.name,
+    }))
+    if (shipping > 0) {
+      itemDetails.push({ id: 'shipping', price: shipping, quantity: 1, name: 'Shipping' })
+    }
+    const publicBaseUrl = appBaseUrl || `${request.protocol}://${request.get('host')}`.replace(/\/+$/, '')
+    try {
+      const redirectUrl = await createMidtransSnapTransaction({
+        transaction_details: {
+          order_id: createdOrder.order.orderNumber,
+          gross_amount: createdOrder.order.total,
+        },
+        customer_details: {
+          first_name: normalizedAddress.name,
+          email: normalizedAddress.email,
+          phone: normalizedAddress.phone,
+        },
+        item_details: itemDetails,
+        callbacks: { finish: `${publicBaseUrl}/?view=orders` },
+      })
+      database.prepare('UPDATE orders SET midtrans_redirect_url = ? WHERE id = ?')
+        .run(redirectUrl, createdOrder.order.id)
+      return response.status(201).json({
+        order: createdOrder.order,
+        remainingStock: createdOrder.remainingStock,
+        payment: { mode: 'midtrans', redirect_url: redirectUrl },
+      })
+    } catch {
+      database.transaction(() => {
+        const failed = database.prepare(`
+          UPDATE orders
+          SET payment_status = 'failed', fulfillment_status = 'cancelled'
+          WHERE id = ? AND payment_status = 'pending' AND fulfillment_status = 'processing'
+        `).run(createdOrder.order.id)
+        if (!failed.changes) return
+        const itemsToRestore = database.prepare(
+          'SELECT product_id AS productId, size, quantity FROM order_items WHERE order_id = ?'
+        ).all(createdOrder.order.id)
+        const restoreStock = database.prepare(`
+          UPDATE product_inventory SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP
+          WHERE product_id = ? AND size = ?
+        `)
+        for (const item of itemsToRestore) {
+          restoreStock.run(item.quantity, item.productId, item.size)
+        }
+        database.prepare('DELETE FROM checkout_idempotency WHERE key_hash = ? AND order_id = ?')
+          .run(idempotencyKeyHash, createdOrder.order.id)
+        recordSystemAudit('system', 'payment_initialization_failed', 'order', createdOrder.order.id, { provider: 'midtrans' })
+      })()
+      return response.status(502).json({ error: 'Unable to start Midtrans payment. The stock reservation has been released.' })
+    }
+  }
   response.status(201).json({
     order: createdOrder.order,
     remainingStock: createdOrder.remainingStock,
     payment: { mode: 'sandbox', charged: false },
   })
-})
+}))
 
 app.get('/api/orders', requireUser, (request, response) => {
   const orders = database.prepare(`

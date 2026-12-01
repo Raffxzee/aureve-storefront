@@ -254,7 +254,10 @@ function ZoomableImage({ src, alt, containerClassName }) {
 }
 
 function App() {
-  const [currentView, setCurrentViewState] = useState(() => window.location.pathname === '/admin' ? 'admin' : 'home')
+  const [currentView, setCurrentViewState] = useState(() => {
+    if (window.location.pathname === '/admin') return 'admin'
+    return new URLSearchParams(window.location.search).get('view') === 'orders' ? 'orders' : 'home'
+  })
   const setCurrentView = (view) => {
     const nextView = typeof view === 'function' ? view(currentView) : view
     setCurrentViewState(nextView)
@@ -291,7 +294,7 @@ function App() {
   const [adminLoginForm, setAdminLoginForm] = useState({ email: '', password: '' })
   const [adminLoginError, setAdminLoginError] = useState('')
   const [adminLoginBusy, setAdminLoginBusy] = useState(false)
-  const [checkoutForm, setCheckoutForm] = useState({ firstName: '', lastName: '', email: '', phone: '', address: '', city: '', postalCode: '', country: 'Indonesia' })
+  const [checkoutForm, setCheckoutForm] = useState({ firstName: '', lastName: '', email: '', phone: '', address: '', district: '', city: '', province: '', postalCode: '', country: 'Indonesia' })
   const [checkoutError, setCheckoutError] = useState('')
   const [checkoutBusy, setCheckoutBusy] = useState(false)
   const [shippingMethod, setShippingMethod] = useState('standard')
@@ -348,6 +351,14 @@ function App() {
   useEffect(() => {
     const canonicalPath = currentView === 'admin' ? '/admin' : '/'
     if (window.location.pathname !== canonicalPath) window.history.pushState({}, '', canonicalPath)
+    if (currentView === 'orders') {
+      const searchParams = new URLSearchParams(window.location.search)
+      if (searchParams.get('view') === 'orders') {
+        searchParams.delete('view')
+        const remainingQuery = searchParams.toString()
+        window.history.replaceState({}, '', `${canonicalPath}${remainingQuery ? `?${remainingQuery}` : ''}`)
+      }
+    }
   }, [currentView])
 
   useEffect(() => {
@@ -369,6 +380,7 @@ function App() {
       if (!resetPasswordStartedRef.current) {
         resetPasswordStartedRef.current = true
         resetPasswordTokenRef.current = resetToken
+        window.history.replaceState({}, '', window.location.pathname)
         setAuthOpen(true)
         setAuthMode('reset')
         setAuthError('')
@@ -555,7 +567,8 @@ function App() {
           body: JSON.stringify({ email: authForm.email }),
         })
         const result = await response.json()
-        setAuthNotice(result.message || 'If the account exists, reset instructions will be sent.')
+        if (!response.ok) throw new Error(result.error || 'Unable to send reset link.')
+        setAuthNotice(result.message)
         return
       }
 
@@ -605,7 +618,8 @@ function App() {
       setAuthOpen(false)
       setAuthForm({ name: '', email: '', password: '', confirmPassword: '' })
     } catch (requestError) {
-      setAuthError(requestError.message)
+      if (authMode === 'forgot' || authMode === 'reset') setAuthNotice(requestError.message)
+      else setAuthError(requestError.message)
     } finally {
       setAuthBusy(false)
     }
@@ -706,8 +720,16 @@ function App() {
         setCheckoutError('Address is required')
         return
       }
+      if (!checkoutForm.district.trim()) {
+        setCheckoutError('District is required')
+        return
+      }
       if (!checkoutForm.city.trim()) {
         setCheckoutError('City is required')
+        return
+      }
+      if (!checkoutForm.province.trim()) {
+        setCheckoutError('Province is required')
         return
       }
       if (!checkoutForm.postalCode.trim()) {
@@ -738,12 +760,14 @@ function App() {
           email: checkoutForm.email,
           phone: checkoutForm.phone,
           address: checkoutForm.address,
+          district: checkoutForm.district,
           city: checkoutForm.city,
+          province: checkoutForm.province,
           postalCode: checkoutForm.postalCode,
           country: checkoutForm.country,
         },
         shippingMethod,
-        paymentMethod: 'sandbox',
+        paymentMethod: 'midtrans',
       })
       if (checkoutIdempotencyRef.current.fingerprint !== requestFingerprint) {
         checkoutIdempotencyRef.current = {
@@ -769,16 +793,25 @@ function App() {
             email: checkoutForm.email,
             phone: checkoutForm.phone,
             address: checkoutForm.address,
+            district: checkoutForm.district,
             city: checkoutForm.city,
+            province: checkoutForm.province,
             postalCode: checkoutForm.postalCode,
             country: checkoutForm.country,
           },
           shippingMethod,
-          paymentMethod: 'sandbox',
+          paymentMethod: 'midtrans',
         }),
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Unable to create your order.')
+      if (result.payment?.mode === 'midtrans') {
+        if (typeof result.payment.redirect_url !== 'string') {
+          throw new Error('Midtrans did not provide a payment redirect URL.')
+        }
+        window.location.href = result.payment.redirect_url
+        return
+      }
       setOrderNumber(result.order.orderNumber)
       setCompletedOrder({ ...result.order, itemCount: bag.reduce((count, item) => count + item.quantity, 0) })
       setShowSuccess(true)
@@ -1916,7 +1949,9 @@ function App() {
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
                             <div className="md:col-span-2"><InputField label="Address" value={checkoutForm.address} onChange={(value) => setCheckoutForm((form) => ({ ...form, address: value }))} required /></div>
+                            <InputField label="District" value={checkoutForm.district} onChange={(value) => setCheckoutForm((form) => ({ ...form, district: value }))} required />
                             <InputField label="City" value={checkoutForm.city} onChange={(value) => setCheckoutForm((form) => ({ ...form, city: value }))} required />
+                            <InputField label="Province" value={checkoutForm.province} onChange={(value) => setCheckoutForm((form) => ({ ...form, province: value }))} required />
                             <InputField label="Postal code" value={checkoutForm.postalCode} onChange={(value) => setCheckoutForm((form) => ({ ...form, postalCode: value }))} required />
                             <div className="md:col-span-2"><InputField label="Country" value={checkoutForm.country} onChange={(value) => setCheckoutForm((form) => ({ ...form, country: value }))} required /></div>
                             <div className="space-y-3 md:col-span-2">
@@ -1944,9 +1979,8 @@ function App() {
                             <h2 className="font-display text-4xl">Secure payment</h2>
                           </div>
                           <div className="border border-[#D8D8D4] bg-[#F7F7F5] p-5">
-                            <p className="text-sm font-medium">Demo payment</p>
-                            <p className="mt-2 text-sm text-[#8A8A86]">This creates an order with payment pending. No card details are collected and no money will be charged.</p>
-                            <p className="mt-4 text-[10px] uppercase tracking-[0.2em]">Live payment gateway not connected</p>
+                            <p className="text-sm font-medium">Midtrans Snap · Sandbox</p>
+                            <p className="mt-2 text-sm text-[#8A8A86]">You will be redirected to Midtrans to complete your sandbox payment. No real charge will be made.</p>
                           </div>
                         </div>
                       )}
@@ -1958,7 +1992,7 @@ function App() {
                           Back
                         </button>
                         <button type="button" disabled={checkoutBusy} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
-                          {checkoutBusy ? 'Saving order' : checkoutStep === 2 ? 'Place demo order' : 'Continue'}
+                          {checkoutBusy ? 'Opening payment' : checkoutStep === 2 ? 'Continue to payment' : 'Continue'}
                         </button>
                       </div>
                     </div>
@@ -2332,7 +2366,7 @@ function App() {
                       </>
                     )}
                   </div>
-                  {authError && <p role="alert" className="text-sm text-[#B3261E]">{authError}</p>}
+                  {authError && (authMode === 'login' || authMode === 'register') && <p role="alert" className="text-sm text-[#B3261E]">{authError}</p>}
                   {authNotice && <p role="status" className="text-sm text-[#5F5F5B]">{authNotice}</p>}
                   <button type="submit" disabled={authBusy} className="w-full border border-black bg-black px-5 py-4 text-[10px] uppercase tracking-[0.24em] text-white disabled:opacity-50">
                     {authBusy ? 'Please wait' : authMode === 'register' ? 'Create account' : authMode === 'forgot' ? 'Send reset link' : authMode === 'reset' ? 'Update password' : 'Sign in'}

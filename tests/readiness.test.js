@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { existsSync } from 'node:fs'
@@ -13,6 +14,7 @@ import Database from 'better-sqlite3'
 
 const projectDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const firstCheckoutKey = '00000000-0000-4000-8000-000000000001'
+const midtransTestSignatureSecret = 'readiness-only-test-fixture'
 let testDirectory
 let serverProcess
 let apiUrl
@@ -58,6 +60,13 @@ async function request(path, options = {}) {
   return { response, body: await response.json() }
 }
 
+function signMidtransNotification(notification) {
+  const signatureKey = createHash('sha512')
+    .update(`${notification.order_id}${notification.status_code}${notification.gross_amount}${midtransTestSignatureSecret}`)
+    .digest('hex')
+  return { ...notification, signature_key: signatureKey }
+}
+
 before(async () => {
   testDirectory = await mkdtemp(resolve(tmpdir(), 'aureve-readiness-'))
   const port = await getAvailablePort()
@@ -68,6 +77,9 @@ before(async () => {
       ...process.env,
       NODE_ENV: 'test',
       SEED_DEV_ADMIN: 'true',
+      MIDTRANS_SERVER_KEY: '',
+      MIDTRANS_SIGNATURE_SECRET_KEY: midtransTestSignatureSecret,
+      MIDTRANS_IS_PRODUCTION: 'false',
       DATABASE_PATH: resolve(testDirectory, 'app.sqlite'),
       API_PORT: String(port),
     },
@@ -212,6 +224,12 @@ test('email verification, password reset, admin audit log, and database backup w
     shippingMethod: 'standard',
     paymentMethod: 'sandbox',
   }
+  const unavailableMidtrans = await request('/api/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000005' },
+    body: JSON.stringify({ ...checkoutBody, paymentMethod: 'midtrans' }),
+  })
+  assert.equal(unavailableMidtrans.response.status, 503)
   const missingIdempotencyKey = await request('/api/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -356,6 +374,114 @@ test('email verification, password reset, admin audit log, and database backup w
   const checkedBackup = new Database(resolve(backupDirectory, backupFiles[0]), { readonly: true })
   assert.equal(checkedBackup.prepare('SELECT value FROM backup_probe').get().value, 'intact')
   checkedBackup.close()
+})
+
+test('Midtrans webhook verifies notifications and applies stock changes once', async () => {
+  const database = new Database(resolve(testDirectory, 'app.sqlite'))
+  const stockBefore = database.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 1 AND size = 'S'
+  `).get().quantity
+  const paymentTotal = 6960000
+  database.transaction(() => {
+    database.prepare(`
+      UPDATE product_inventory SET quantity = ? WHERE product_id = 1 AND size = 'S'
+    `).run(stockBefore + 2)
+    const insertOrder = database.prepare(`
+      INSERT INTO orders (
+        order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
+        payment_method, payment_status, midtrans_order_id, midtrans_gross_amount,
+        reservation_expires_at, customer_email, currency_code
+      ) VALUES (?, NULL, ?, ?, ?, 'standard', ?, 'midtrans', 'pending', ?, ?, ?, ?, 'IDR')
+    `)
+    const insertItem = database.prepare(`
+      INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
+      VALUES ((SELECT id FROM orders WHERE order_number = ?), 1, 'Sculpted Wool Blazer', 6720000, 'S', 1)
+    `)
+    const reserveStock = database.prepare(`
+      UPDATE product_inventory SET quantity = quantity - 1 WHERE product_id = 1 AND size = 'S'
+    `)
+    for (const orderId of ['AUR-MIDTRANS-PAID', 'AUR-MIDTRANS-FAILED']) {
+      insertOrder.run(
+        orderId,
+        6720000,
+        240000,
+        paymentTotal,
+        JSON.stringify({ name: 'Webhook Test', email: 'webhook@example.com' }),
+        orderId,
+        paymentTotal,
+        Date.now() + 45 * 60 * 1000,
+        'webhook@example.com',
+      )
+      insertItem.run(orderId)
+      reserveStock.run()
+    }
+  })()
+  database.close()
+
+  const paidNotification = {
+    order_id: 'AUR-MIDTRANS-PAID',
+    status_code: '200',
+    gross_amount: `${paymentTotal}.00`,
+    transaction_status: 'settlement',
+  }
+  const invalidSignature = await request('/api/payments/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...signMidtransNotification(paidNotification), signature_key: '0'.repeat(128) }),
+  })
+  assert.equal(invalidSignature.response.status, 403)
+
+  const amountMismatchNotification = signMidtransNotification({
+    ...paidNotification,
+    gross_amount: `${paymentTotal + 1}.00`,
+  })
+  const amountMismatch = await request('/api/payments/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(amountMismatchNotification),
+  })
+  assert.equal(amountMismatch.response.status, 400)
+
+  const signedPaidNotification = signMidtransNotification(paidNotification)
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const paidWebhook = await request('/api/payments/webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(signedPaidNotification),
+    })
+    assert.equal(paidWebhook.response.status, 200)
+  }
+
+  const failedNotification = signMidtransNotification({
+    order_id: 'AUR-MIDTRANS-FAILED',
+    status_code: '202',
+    gross_amount: `${paymentTotal}.00`,
+    transaction_status: 'deny',
+  })
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const failedWebhook = await request('/api/payments/webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(failedNotification),
+    })
+    assert.equal(failedWebhook.response.status, 200)
+  }
+
+  const checkedDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const paymentOrders = checkedDatabase.prepare(`
+    SELECT order_number AS orderNumber, payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus
+    FROM orders WHERE midtrans_order_id LIKE 'AUR-MIDTRANS-%'
+  `).all()
+  const paidOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-PAID')
+  const failedOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-FAILED')
+  assert.equal(paidOrder.paymentStatus, 'paid')
+  assert.equal(paidOrder.fulfillmentStatus, 'processing')
+  assert.equal(failedOrder.paymentStatus, 'failed')
+  assert.equal(failedOrder.fulfillmentStatus, 'cancelled')
+  assert.equal(checkedDatabase.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 1 AND size = 'S'
+  `).get().quantity, stockBefore + 1)
+  checkedDatabase.close()
 })
 
 test('expired unpaid orders are cancelled and stock is restored once', async () => {
@@ -514,6 +640,9 @@ test('production refuses to start without required deployment secrets before ope
       NODE_ENV: 'production',
       DATABASE_PATH: databasePath,
       API_PORT: '0',
+      MIDTRANS_SERVER_KEY: '',
+      MIDTRANS_SIGNATURE_SECRET_KEY: '',
+      MIDTRANS_IS_PRODUCTION: 'false',
       ADMIN_EMAIL: '',
       ADMIN_PASSWORD: '',
       SMTP_HOST: '',
@@ -539,6 +668,9 @@ test('production refuses known demo and placeholder deployment values', () => {
       NODE_ENV: 'production',
       DATABASE_PATH: databasePath,
       API_PORT: '0',
+      MIDTRANS_SERVER_KEY: '',
+      MIDTRANS_SIGNATURE_SECRET_KEY: '',
+      MIDTRANS_IS_PRODUCTION: 'false',
       ADMIN_EMAIL: 'CHANGE_ME_admin@your-domain.com',
       ADMIN_PASSWORD: 'CHANGE_ME_use-a-long-random-password',
       SMTP_HOST: 'CHANGE_ME.smtp-provider.com',
