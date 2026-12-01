@@ -284,7 +284,7 @@ function App() {
   const [openAccordion, setOpenAccordion] = useState('composition')
   const [user, setUser] = useState(null)
   const [authMode, setAuthMode] = useState('login')
-  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' })
+  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '', confirmPassword: '' })
   const [authError, setAuthError] = useState('')
   const [authNotice, setAuthNotice] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
@@ -323,6 +323,8 @@ function App() {
   const articleFormRef = useRef(null)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
   const emailVerificationStartedRef = useRef(false)
+  const resetPasswordStartedRef = useRef(false)
+  const resetPasswordTokenRef = useRef('')
   const [contactDetails, setContactDetails] = useState(initialContactDetails)
   const [contactDraft, setContactDraft] = useState(initialContactDetails)
 
@@ -361,7 +363,21 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const token = new URLSearchParams(window.location.search).get('verifyEmail')
+    const searchParams = new URLSearchParams(window.location.search)
+    const resetToken = searchParams.get('resetPassword')
+    if (resetToken) {
+      if (!resetPasswordStartedRef.current) {
+        resetPasswordStartedRef.current = true
+        resetPasswordTokenRef.current = resetToken
+        setAuthOpen(true)
+        setAuthMode('reset')
+        setAuthError('')
+        setAuthNotice('')
+      }
+      return
+    }
+
+    const token = searchParams.get('verifyEmail')
     if (!token || emailVerificationStartedRef.current) return
     emailVerificationStartedRef.current = true
     window.history.replaceState({}, '', window.location.pathname)
@@ -532,23 +548,62 @@ function App() {
     setAuthNotice('')
     setAuthBusy(true)
     try {
+      if (authMode === 'forgot') {
+        const response = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: authForm.email }),
+        })
+        const result = await response.json()
+        setAuthNotice(result.message || 'If the account exists, reset instructions will be sent.')
+        return
+      }
+
+      if (authMode === 'reset') {
+        if (authForm.password !== authForm.confirmPassword) {
+          throw new Error('Passwords do not match.')
+        }
+        if (authForm.password.length < 8 || authForm.password.length > 128) {
+          throw new Error('Password must be between 8 and 128 characters.')
+        }
+        if (new TextEncoder().encode(authForm.password).length > 72) {
+          throw new Error('Password must be no more than 72 bytes.')
+        }
+
+        const response = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: resetPasswordTokenRef.current, password: authForm.password }),
+        })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Unable to reset password.')
+        setAuthNotice(result.message)
+        setAuthForm({ name: '', email: '', password: '', confirmPassword: '' })
+        setAuthMode('login')
+        window.history.replaceState({}, '', window.location.pathname)
+        return
+      }
+
+      const requestBody = authMode === 'register'
+        ? { name: authForm.name, email: authForm.email, password: authForm.password }
+        : { email: authForm.email, password: authForm.password }
       const response = await fetch(`/api/auth/${authMode === 'register' ? 'register' : 'login'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(authForm),
+        body: JSON.stringify(requestBody),
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Unable to sign in.')
       if (authMode === 'register') {
         setAuthNotice(result.message)
-        setAuthForm((form) => ({ ...form, password: '' }))
+        setAuthForm((form) => ({ ...form, password: '', confirmPassword: '' }))
         setAuthMode('login')
         return
       }
       setUser(result.user)
       setCheckoutForm((form) => ({ ...form, firstName: result.user.name.split(' ')[0], lastName: result.user.name.split(' ').slice(1).join(' '), email: result.user.email }))
       setAuthOpen(false)
-      setAuthForm({ name: '', email: '', password: '' })
+      setAuthForm({ name: '', email: '', password: '', confirmPassword: '' })
     } catch (requestError) {
       setAuthError(requestError.message)
     } finally {
@@ -2240,13 +2295,13 @@ function App() {
               <div className="mb-6 flex items-center justify-between">
                 <div>
                   <p className="nav-label text-[#8A8A86]">Account</p>
-                  <h3 className="font-display text-4xl">{user ? 'Your account' : authMode === 'register' ? 'Create account' : 'Welcome back'}</h3>
+                  <h3 className="font-display text-4xl">{authMode === 'reset' ? 'Reset password' : authMode === 'forgot' ? 'Forgot password' : user ? 'Your account' : authMode === 'register' ? 'Create account' : 'Welcome back'}</h3>
                 </div>
                 <button type="button" className="flex h-10 w-10 items-center justify-center border border-[#D8D8D4] bg-white" onClick={() => setAuthOpen(false)}>
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              {user ? (
+              {user && authMode !== 'reset' && authMode !== 'forgot' ? (
                 <div className="space-y-5">
                   <p className="text-sm">Signed in as <strong>{user.email}</strong></p>
                   <div className="flex flex-wrap gap-3">
@@ -2264,17 +2319,39 @@ function App() {
                     {authMode === 'register' && (
                       <InputField label="Full name" value={authForm.name} onChange={(value) => setAuthForm((form) => ({ ...form, name: value }))} required autoComplete="name" />
                     )}
-                    <InputField label="Email address" type="email" value={authForm.email} onChange={(value) => setAuthForm((form) => ({ ...form, email: value }))} required autoComplete="email" />
-                    <InputField label="Password" type="password" value={authForm.password} onChange={(value) => setAuthForm((form) => ({ ...form, password: value }))} required autoComplete={authMode === 'register' ? 'new-password' : 'current-password'} />
+                    {(authMode === 'login' || authMode === 'register' || authMode === 'forgot') && (
+                      <InputField label="Email address" type="email" value={authForm.email} onChange={(value) => setAuthForm((form) => ({ ...form, email: value }))} required autoComplete="email" />
+                    )}
+                    {(authMode === 'login' || authMode === 'register') && (
+                      <InputField label="Password" type="password" value={authForm.password} onChange={(value) => setAuthForm((form) => ({ ...form, password: value }))} required autoComplete={authMode === 'register' ? 'new-password' : 'current-password'} />
+                    )}
+                    {authMode === 'reset' && (
+                      <>
+                        <InputField label="New password" type="password" value={authForm.password} onChange={(value) => setAuthForm((form) => ({ ...form, password: value }))} autoComplete="new-password" />
+                        <InputField label="Confirm new password" type="password" value={authForm.confirmPassword} onChange={(value) => setAuthForm((form) => ({ ...form, confirmPassword: value }))} autoComplete="new-password" />
+                      </>
+                    )}
                   </div>
                   {authError && <p role="alert" className="text-sm text-[#B3261E]">{authError}</p>}
                   {authNotice && <p role="status" className="text-sm text-[#5F5F5B]">{authNotice}</p>}
                   <button type="submit" disabled={authBusy} className="w-full border border-black bg-black px-5 py-4 text-[10px] uppercase tracking-[0.24em] text-white disabled:opacity-50">
-                    {authBusy ? 'Please wait' : authMode === 'register' ? 'Create account' : 'Sign in'}
+                    {authBusy ? 'Please wait' : authMode === 'register' ? 'Create account' : authMode === 'forgot' ? 'Send reset link' : authMode === 'reset' ? 'Update password' : 'Sign in'}
                   </button>
-                  <button type="button" className="w-full py-2 text-[10px] uppercase tracking-[0.2em] text-[#8A8A86]" onClick={() => { setAuthMode(authMode === 'register' ? 'login' : 'register'); setAuthError(''); }}>
-                    {authMode === 'register' ? 'Already have an account? Sign in' : 'New to AUREVÉ? Create an account'}
-                  </button>
+                  {authMode === 'login' && (
+                    <button type="button" className="w-full py-1 text-[10px] uppercase tracking-[0.2em] text-[#8A8A86]" onClick={() => { setAuthMode('forgot'); setAuthError(''); setAuthNotice(''); }}>
+                      Forgot password?
+                    </button>
+                  )}
+                  {(authMode === 'forgot' || authMode === 'reset') && (
+                    <button type="button" className="w-full py-2 text-[10px] uppercase tracking-[0.2em] text-[#8A8A86]" onClick={() => { if (authMode === 'reset') setAuthForm((form) => ({ ...form, password: '', confirmPassword: '' })); setAuthMode('login'); setAuthError(''); setAuthNotice(''); }}>
+                      Back to sign in
+                    </button>
+                  )}
+                  {(authMode === 'login' || authMode === 'register') && (
+                    <button type="button" className="w-full py-2 text-[10px] uppercase tracking-[0.2em] text-[#8A8A86]" onClick={() => { setAuthMode(authMode === 'register' ? 'login' : 'register'); setAuthError(''); setAuthNotice(''); }}>
+                      {authMode === 'register' ? 'Already have an account? Sign in' : 'New to AUREVÉ? Create an account'}
+                    </button>
+                  )}
                 </form>
               )}
             </motion.div>
