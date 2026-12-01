@@ -1,5 +1,5 @@
 import { randomBytes, createHash } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +10,11 @@ import express from 'express'
 import rateLimit from 'express-rate-limit'
 import multer from 'multer'
 import nodemailer from 'nodemailer'
+
+const envFilePath = fileURLToPath(new URL('../.env', import.meta.url))
+if (process.env.NODE_ENV !== 'test' && typeof process.loadEnvFile === 'function' && existsSync(envFilePath)) {
+  process.loadEnvFile(envFilePath)
+}
 
 const serverDirectory = dirname(fileURLToPath(import.meta.url))
 const databasePath = resolve(process.env.DATABASE_PATH || `${serverDirectory}/../data/aureve.sqlite`)

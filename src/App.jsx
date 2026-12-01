@@ -286,6 +286,7 @@ function App() {
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' })
   const [authError, setAuthError] = useState('')
+  const [authNotice, setAuthNotice] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const [adminLoginForm, setAdminLoginForm] = useState({ email: '', password: '' })
   const [adminLoginError, setAdminLoginError] = useState('')
@@ -321,6 +322,7 @@ function App() {
   const productFormRef = useRef(null)
   const articleFormRef = useRef(null)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
+  const emailVerificationStartedRef = useRef(false)
   const [contactDetails, setContactDetails] = useState(initialContactDetails)
   const [contactDraft, setContactDraft] = useState(initialContactDetails)
 
@@ -356,6 +358,27 @@ function App() {
         }
       })
       .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    const token = new URLSearchParams(window.location.search).get('verifyEmail')
+    if (!token || emailVerificationStartedRef.current) return
+    emailVerificationStartedRef.current = true
+    window.history.replaceState({}, '', window.location.pathname)
+    setAuthOpen(true)
+    setAuthMode('login')
+    setAuthError('')
+    fetch('/api/auth/verify-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    })
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Unable to verify email.')
+        setAuthNotice(result.message)
+      })
+      .catch((requestError) => setAuthNotice(requestError.message))
   }, [])
 
   useEffect(() => {
@@ -506,6 +529,7 @@ function App() {
   const handleAuthSubmit = async (event) => {
     event.preventDefault()
     setAuthError('')
+    setAuthNotice('')
     setAuthBusy(true)
     try {
       const response = await fetch(`/api/auth/${authMode === 'register' ? 'register' : 'login'}`, {
@@ -515,6 +539,12 @@ function App() {
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Unable to sign in.')
+      if (authMode === 'register') {
+        setAuthNotice(result.message)
+        setAuthForm((form) => ({ ...form, password: '' }))
+        setAuthMode('login')
+        return
+      }
       setUser(result.user)
       setCheckoutForm((form) => ({ ...form, firstName: result.user.name.split(' ')[0], lastName: result.user.name.split(' ').slice(1).join(' '), email: result.user.email }))
       setAuthOpen(false)
@@ -2238,6 +2268,7 @@ function App() {
                     <InputField label="Password" type="password" value={authForm.password} onChange={(value) => setAuthForm((form) => ({ ...form, password: value }))} required autoComplete={authMode === 'register' ? 'new-password' : 'current-password'} />
                   </div>
                   {authError && <p role="alert" className="text-sm text-[#B3261E]">{authError}</p>}
+                  {authNotice && <p role="status" className="text-sm text-[#5F5F5B]">{authNotice}</p>}
                   <button type="submit" disabled={authBusy} className="w-full border border-black bg-black px-5 py-4 text-[10px] uppercase tracking-[0.24em] text-white disabled:opacity-50">
                     {authBusy ? 'Please wait' : authMode === 'register' ? 'Create account' : 'Sign in'}
                   </button>
