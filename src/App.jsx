@@ -261,6 +261,20 @@ function ZoomableImage({ src, alt, containerClassName }) {
   )
 }
 
+function getCheckoutAddress(form) {
+  return {
+    name: `${form.firstName} ${form.lastName}`.trim(),
+    email: form.email,
+    phone: form.phone,
+    address: form.address,
+    district: form.district,
+    city: form.city,
+    province: form.province,
+    postalCode: form.postalCode,
+    country: form.country,
+  }
+}
+
 function App() {
   const [currentView, setCurrentViewState] = useState(() => {
     if (window.location.pathname === '/admin') return 'admin'
@@ -311,7 +325,9 @@ function App() {
   const [shippingRates, setShippingRates] = useState([])
   const [selectedShippingRateId, setSelectedShippingRateId] = useState('')
   const [shippingRatesLoading, setShippingRatesLoading] = useState(false)
+  const [shippingRatesDebouncing, setShippingRatesDebouncing] = useState(false)
   const [shippingRatesError, setShippingRatesError] = useState('')
+  const [shippingRatesReloadCount, setShippingRatesReloadCount] = useState(0)
   const [paymentOrderStatus, setPaymentOrderStatus] = useState(null)
   const [paymentOrderStatusLoading, setPaymentOrderStatusLoading] = useState(false)
   const [paymentOrderStatusError, setPaymentOrderStatusError] = useState('')
@@ -341,7 +357,13 @@ function App() {
   const [articleDraft, setArticleDraft] = useState({ category: '', title: '', image: '', alt: '', excerpt: '', body: '', status: 'draft' })
   const productFormRef = useRef(null)
   const articleFormRef = useRef(null)
+  const checkoutFormRef = useRef(null)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
+  const lastRatesRequestKeyRef = useRef('')
+  const lastRatesRequestAtRef = useRef(0)
+  const observedRatesRequestKeyRef = useRef('')
+  const handledRatesReloadCountRef = useRef(0)
+  const ratesRateLimitBlockedRef = useRef(false)
   const orderStatusTokenRef = useRef('')
   const favoriteRequestsRef = useRef(new Set())
   const emailVerificationStartedRef = useRef(false)
@@ -350,9 +372,37 @@ function App() {
   const [contactDetails, setContactDetails] = useState(initialContactDetails)
   const [contactDraft, setContactDraft] = useState(initialContactDetails)
   const shippingRequestKey = JSON.stringify({
-    address: checkoutForm,
+    address: getCheckoutAddress(checkoutForm),
     items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
   })
+
+  const syncCheckoutFormFromDom = useCallback(() => {
+    const formElement = checkoutFormRef.current
+    if (!formElement) return checkoutForm
+
+    const nextForm = { ...checkoutForm }
+    const changedFields = []
+    for (const element of formElement.elements) {
+      if (!element.name || !Object.prototype.hasOwnProperty.call(nextForm, element.name)) continue
+      if (nextForm[element.name] === element.value) continue
+      nextForm[element.name] = element.value
+      changedFields.push(element.name)
+    }
+
+    if (changedFields.length > 0) {
+      const fieldMap = {
+        firstName: 'contactName',
+        lastName: 'contactName',
+        email: 'contactEmail',
+        phone: 'contactPhone',
+      }
+      const changedValidationFields = changedFields.map((field) => fieldMap[field] || field)
+      setCheckoutForm(nextForm)
+      setCheckoutMissingFields((fields) => fields.filter((field) => !changedValidationFields.includes(field)))
+      setCheckoutError('')
+    }
+    return nextForm
+  }, [checkoutForm])
 
   const refreshPaymentOrderStatus = useCallback(async () => {
     const token = window.sessionStorage.getItem('aureve_order_status_token')
@@ -520,48 +570,91 @@ function App() {
 
   useEffect(() => {
     if (currentView !== 'checkout' || checkoutStep !== 1) return
-    const request = JSON.parse(shippingRequestKey)
-    const invalidFields = Object.keys(getCheckoutShippingValidationErrors(checkoutForm))
+    const synchronizedForm = syncCheckoutFormFromDom()
+    const request = {
+      address: getCheckoutAddress(synchronizedForm),
+      items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
+    }
+    const requestKey = JSON.stringify(request)
+    const keyChanged = observedRatesRequestKeyRef.current !== requestKey
+    if (keyChanged) observedRatesRequestKeyRef.current = requestKey
+
+    const invalidFields = Object.keys(getCheckoutShippingValidationErrors(synchronizedForm))
     if (invalidFields.length || request.items.length === 0) {
-      setShippingRates([])
-      setSelectedShippingRateId('')
       setShippingRatesLoading(false)
-      setShippingRatesError(request.items.length === 0 ? 'Keranjang kosong. Tambahkan produk sebelum memilih pengiriman.' : '')
-      setCheckoutMissingFields(invalidFields)
+      setShippingRatesDebouncing(false)
+      if (keyChanged) {
+        setShippingRates([])
+        setSelectedShippingRateId('')
+        setShippingRatesError(request.items.length === 0 ? 'Keranjang kosong. Tambahkan produk sebelum memilih pengiriman.' : '')
+        lastRatesRequestKeyRef.current = ''
+      }
       return
     }
 
     let cancelled = false
-    setShippingRates([])
-    setSelectedShippingRateId('')
-    setShippingRatesLoading(true)
+    const manualReload = shippingRatesReloadCount > handledRatesReloadCountRef.current
+    if (ratesRateLimitBlockedRef.current && !manualReload) {
+      setShippingRatesLoading(false)
+      setShippingRatesDebouncing(false)
+      setShippingRatesError('Terlalu banyak permintaan tarif. Tunggu beberapa menit, lalu klik Muat ulang tarif.')
+      return
+    }
+    if (!manualReload && requestKey === lastRatesRequestKeyRef.current) {
+      setShippingRatesLoading(false)
+      setShippingRatesDebouncing(false)
+      setShippingRatesError('')
+      return
+    }
+
+    const waitForMinimumInterval = Math.max(0, 3000 - (Date.now() - lastRatesRequestAtRef.current))
+    const waitForDebounce = manualReload ? 0 : 800
+    const delay = Math.max(waitForDebounce, waitForMinimumInterval)
+    setShippingRatesLoading(false)
+    setShippingRatesDebouncing(true)
     setShippingRatesError('')
-    setCheckoutMissingFields([])
-    requestJSON('/api/shipping/rates', {
-      method: 'POST',
-      body: JSON.stringify(request),
-    })
-      .then(({ rates }) => {
+    const requestTimer = window.setTimeout(async () => {
+      if (cancelled) return
+      setShippingRatesDebouncing(false)
+      setShippingRatesLoading(true)
+      setShippingRatesError('')
+      lastRatesRequestAtRef.current = Date.now()
+      if (manualReload) handledRatesReloadCountRef.current = shippingRatesReloadCount
+
+      try {
+        const { rates } = await requestJSON('/api/shipping/rates', {
+          method: 'POST',
+          body: JSON.stringify(request),
+        })
         if (cancelled) return
         if (!Array.isArray(rates) || rates.length === 0) {
           setShippingRatesError('No delivery services are available for this address. Update your address or try again later.')
           return
         }
+        ratesRateLimitBlockedRef.current = false
+        lastRatesRequestKeyRef.current = requestKey
         setShippingRates(rates)
         setSelectedShippingRateId(rates.reduce((lowest, rate) => rate.price < lowest.price ? rate : lowest).id)
-      })
-      .catch((requestError) => {
+      } catch (requestError) {
         if (cancelled) return
+        if (requestError.status === 429) {
+          ratesRateLimitBlockedRef.current = true
+          setShippingRatesError('Terlalu banyak permintaan tarif. Tunggu beberapa menit, lalu klik Muat ulang tarif.')
+          return
+        }
         if (requestError.status === 400 && Array.isArray(requestError.data?.missingFields)) {
           setCheckoutMissingFields(requestError.data.missingFields)
         }
         setShippingRatesError(getShippingRateErrorMessage(requestError))
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setShippingRatesLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [checkoutForm, checkoutStep, currentView, shippingRequestKey])
+      }
+    }, delay)
+    return () => {
+      cancelled = true
+      window.clearTimeout(requestTimer)
+    }
+  }, [bag, checkoutStep, currentView, shippingRatesReloadCount, shippingRequestKey, syncCheckoutFormFromDom])
 
   useEffect(() => {
     if (currentView === 'order-status') refreshPaymentOrderStatus()
@@ -670,12 +763,14 @@ function App() {
   const subtotal = bag.reduce((sum, item) => sum + item.price * item.quantity, 0)
   const bagItemCount = bag.reduce((count, item) => count + item.quantity, 0)
   const checkoutItemCount = showSuccess ? completedOrder?.itemCount || 0 : bagItemCount
-  const selectedShippingRate = shippingRates.find((rate) => rate.id === selectedShippingRateId)
+  const selectedShippingRate = lastRatesRequestKeyRef.current === shippingRequestKey
+    ? shippingRates.find((rate) => rate.id === selectedShippingRateId)
+    : undefined
   const shipping = selectedShippingRate?.price ?? 0
   const total = subtotal + shipping
 
   const updateCheckoutField = (field, value) => {
-    setCheckoutForm((form) => ({ ...form, [field]: value }))
+    setCheckoutForm((form) => form[field] === value ? form : { ...form, [field]: value })
     const fieldMap = {
       firstName: 'contactName',
       lastName: 'contactName',
@@ -683,8 +778,23 @@ function App() {
       phone: 'contactPhone',
     }
     const validationField = fieldMap[field] || field
-    setCheckoutMissingFields((fields) => fields.filter((missingField) => missingField !== validationField))
+    setCheckoutMissingFields((fields) => {
+      const nextFields = fields.filter((missingField) => missingField !== validationField)
+      return nextFields.length === fields.length ? fields : nextFields
+    })
     setCheckoutError('')
+  }
+
+  const handleReloadShippingRates = () => {
+    if (shippingRatesLoading) return
+    const synchronizedForm = syncCheckoutFormFromDom()
+    const invalidFields = Object.keys(getCheckoutShippingValidationErrors(synchronizedForm))
+    if (invalidFields.length > 0) {
+      setCheckoutMissingFields(invalidFields)
+      return
+    }
+    ratesRateLimitBlockedRef.current = false
+    setShippingRatesReloadCount((count) => count + 1)
   }
 
   const handleToggleFavorite = async (productId) => {
@@ -857,8 +967,9 @@ function App() {
 
 
   const advanceCheckout = () => {
+    const synchronizedForm = syncCheckoutFormFromDom()
     if (checkoutStep === 0) {
-      const errors = getCheckoutShippingValidationErrors(checkoutForm)
+      const errors = getCheckoutShippingValidationErrors(synchronizedForm)
       const contactFields = ['contactName', 'contactEmail', 'contactPhone']
       const invalidFields = contactFields.filter((field) => errors[field])
       if (invalidFields.length) {
@@ -867,7 +978,7 @@ function App() {
       }
       setCheckoutMissingFields([])
     } else if (checkoutStep === 1) {
-      const errors = getCheckoutShippingValidationErrors(checkoutForm)
+      const errors = getCheckoutShippingValidationErrors(synchronizedForm)
       const invalidFields = Object.keys(errors)
       setCheckoutMissingFields(invalidFields)
       if (invalidFields.length) {
@@ -883,6 +994,7 @@ function App() {
   }
 
   const handlePlaceOrder = async () => {
+    const synchronizedForm = syncCheckoutFormFromDom()
     if (bag.length === 0) {
       setCheckoutError('Your bag is empty.')
       return
@@ -897,17 +1009,7 @@ function App() {
     try {
       const requestFingerprint = JSON.stringify({
         items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
-        address: {
-          name: `${checkoutForm.firstName} ${checkoutForm.lastName}`.trim(),
-          email: checkoutForm.email,
-          phone: checkoutForm.phone,
-          address: checkoutForm.address,
-          district: checkoutForm.district,
-          city: checkoutForm.city,
-          province: checkoutForm.province,
-          postalCode: checkoutForm.postalCode,
-          country: checkoutForm.country,
-        },
+        address: getCheckoutAddress(synchronizedForm),
         shippingRateId: selectedShippingRate.id,
         shippingRatePrice: selectedShippingRate.carrierPrice,
         shippingPrice: selectedShippingRate.price,
@@ -936,17 +1038,7 @@ function App() {
         },
         body: JSON.stringify({
           items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
-          address: {
-            name: `${checkoutForm.firstName} ${checkoutForm.lastName}`.trim(),
-            email: checkoutForm.email,
-            phone: checkoutForm.phone,
-            address: checkoutForm.address,
-            district: checkoutForm.district,
-            city: checkoutForm.city,
-            province: checkoutForm.province,
-            postalCode: checkoutForm.postalCode,
-            country: checkoutForm.country,
-          },
+          address: getCheckoutAddress(synchronizedForm),
           shippingRateId: selectedShippingRate.id,
           shippingRatePrice: selectedShippingRate.carrierPrice,
           shippingPrice: selectedShippingRate.price,
@@ -2159,7 +2251,16 @@ function App() {
                   </div>
                 </div>
 
-                <div className="rounded-none border border-[#D8D8D4] bg-white p-6 md:p-8">
+                <form
+                  ref={checkoutFormRef}
+                  className="rounded-none border border-[#D8D8D4] bg-white p-6 md:p-8"
+                  noValidate
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    if (checkoutStep === 2) handlePlaceOrder()
+                    else advanceCheckout()
+                  }}
+                >
                   {showSuccess ? (
                     <div className="space-y-8 py-8 text-center">
                       <div className="mx-auto flex h-14 w-14 items-center justify-center border border-black bg-black text-white">
@@ -2186,10 +2287,10 @@ function App() {
                             {!user && <p className="mt-2 text-sm text-[#686864]">No account is needed. We’ll use these details for your order and delivery updates.</p>}
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <InputField label="First name" value={checkoutForm.firstName} onChange={(value) => updateCheckoutField('firstName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
-                            <InputField label="Last name" value={checkoutForm.lastName} onChange={(value) => updateCheckoutField('lastName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
-                            <div className="md:col-span-2"><InputField label="Email address" type="email" value={checkoutForm.email} onChange={(value) => updateCheckoutField('email', value)} invalid={checkoutMissingFields.includes('contactEmail')} error={checkoutMissingFields.includes('contactEmail') ? checkoutShippingFieldMessages.contactEmail : ''} required /></div>
-                            <div className="md:col-span-2"><InputField label="Phone" type="tel" value={checkoutForm.phone} onChange={(value) => updateCheckoutField('phone', value)} invalid={checkoutMissingFields.includes('contactPhone')} error={checkoutMissingFields.includes('contactPhone') ? checkoutShippingFieldMessages.contactPhone : ''} required /></div>
+                            <InputField label="First name" name="firstName" autoComplete="given-name" value={checkoutForm.firstName} onChange={(value) => updateCheckoutField('firstName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <InputField label="Last name" name="lastName" autoComplete="family-name" value={checkoutForm.lastName} onChange={(value) => updateCheckoutField('lastName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <div className="md:col-span-2"><InputField label="Email address" name="email" autoComplete="email" type="email" value={checkoutForm.email} onChange={(value) => updateCheckoutField('email', value)} invalid={checkoutMissingFields.includes('contactEmail')} error={checkoutMissingFields.includes('contactEmail') ? checkoutShippingFieldMessages.contactEmail : ''} required /></div>
+                            <div className="md:col-span-2"><InputField label="Phone" name="phone" autoComplete="tel" type="tel" value={checkoutForm.phone} onChange={(value) => updateCheckoutField('phone', value)} invalid={checkoutMissingFields.includes('contactPhone')} error={checkoutMissingFields.includes('contactPhone') ? checkoutShippingFieldMessages.contactPhone : ''} required /></div>
                           </div>
                         </div>
                       )}
@@ -2201,20 +2302,22 @@ function App() {
                             <h2 className="font-display text-4xl">Delivery information</h2>
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <div className="md:col-span-2"><TextAreaField label="Alamat lengkap (jalan, nomor, RT/RW)" value={checkoutForm.address} onChange={(value) => updateCheckoutField('address', value)} invalid={checkoutMissingFields.includes('address')} error={checkoutMissingFields.includes('address') ? checkoutShippingFieldMessages.address : ''} required /></div>
-                            <InputField label="Kecamatan" value={checkoutForm.district} onChange={(value) => updateCheckoutField('district', value)} invalid={checkoutMissingFields.includes('district')} error={checkoutMissingFields.includes('district') ? checkoutShippingFieldMessages.district : ''} required />
-                            <InputField label="Kota" value={checkoutForm.city} onChange={(value) => updateCheckoutField('city', value)} invalid={checkoutMissingFields.includes('city')} error={checkoutMissingFields.includes('city') ? checkoutShippingFieldMessages.city : ''} required />
-                            <InputField label="Provinsi" value={checkoutForm.province} onChange={(value) => updateCheckoutField('province', value)} invalid={checkoutMissingFields.includes('province')} error={checkoutMissingFields.includes('province') ? checkoutShippingFieldMessages.province : ''} required />
-                            <InputField label="Kode pos" value={checkoutForm.postalCode} onChange={(value) => updateCheckoutField('postalCode', value)} invalid={checkoutMissingFields.includes('postalCode')} error={checkoutMissingFields.includes('postalCode') ? checkoutShippingFieldMessages.postalCode : ''} required />
-                            <div className="md:col-span-2"><InputField label="Negara" value={checkoutForm.country} onChange={(value) => updateCheckoutField('country', value)} invalid={checkoutMissingFields.includes('country')} error={checkoutMissingFields.includes('country') ? checkoutShippingFieldMessages.country : ''} required /></div>
+                            <div className="md:col-span-2"><TextAreaField label="Alamat lengkap (jalan, nomor, RT/RW)" name="address" autoComplete="street-address" value={checkoutForm.address} onChange={(value) => updateCheckoutField('address', value)} invalid={checkoutMissingFields.includes('address')} error={checkoutMissingFields.includes('address') ? checkoutShippingFieldMessages.address : ''} required /></div>
+                            <InputField label="Kecamatan" name="district" value={checkoutForm.district} onChange={(value) => updateCheckoutField('district', value)} invalid={checkoutMissingFields.includes('district')} error={checkoutMissingFields.includes('district') ? checkoutShippingFieldMessages.district : ''} required />
+                            <InputField label="Kota" name="city" autoComplete="address-level2" value={checkoutForm.city} onChange={(value) => updateCheckoutField('city', value)} invalid={checkoutMissingFields.includes('city')} error={checkoutMissingFields.includes('city') ? checkoutShippingFieldMessages.city : ''} required />
+                            <InputField label="Provinsi" name="province" autoComplete="address-level1" value={checkoutForm.province} onChange={(value) => updateCheckoutField('province', value)} invalid={checkoutMissingFields.includes('province')} error={checkoutMissingFields.includes('province') ? checkoutShippingFieldMessages.province : ''} required />
+                            <InputField label="Kode pos" name="postalCode" autoComplete="postal-code" value={checkoutForm.postalCode} onChange={(value) => updateCheckoutField('postalCode', value)} invalid={checkoutMissingFields.includes('postalCode')} error={checkoutMissingFields.includes('postalCode') ? checkoutShippingFieldMessages.postalCode : ''} required />
+                            <div className="md:col-span-2"><InputField label="Negara" name="country" autoComplete="country-name" value={checkoutForm.country} onChange={(value) => updateCheckoutField('country', value)} invalid={checkoutMissingFields.includes('country')} error={checkoutMissingFields.includes('country') ? checkoutShippingFieldMessages.country : ''} required /></div>
                             <div className="space-y-3 md:col-span-2">
                               <p className="nav-label text-[#8A8A86]">Delivery service</p>
                               {shippingRatesLoading ? (
                                 <p role="status" className="text-sm text-[#686864]">Memuat tarif...</p>
+                              ) : shippingRatesDebouncing ? (
+                                <p role="status" className="text-sm text-[#686864]">Tarif akan dimuat setelah alamat selesai diisi.</p>
                               ) : shippingRatesError ? (
                                 <p role="alert" className="text-sm text-[#B3261E]">{shippingRatesError}</p>
                               ) : shippingRates.length === 0 ? (
-                                <p className="text-sm text-[#686864]">{checkoutMissingFields.length ? 'Lengkapi data yang ditandai agar tarif dapat dimuat.' : 'Tarif belum tersedia. Periksa alamat dan coba lagi.'}</p>
+                                <p className="text-sm text-[#686864]">Lengkapi detail alamat agar tarif dapat dimuat.</p>
                               ) : (
                                 <div className="grid gap-3 sm:grid-cols-2">
                                   {shippingRates.map((rate) => (
@@ -2228,6 +2331,9 @@ function App() {
                               {subtotal >= 8000000 && shippingRates.length > 0 && (
                                 <p className="text-xs text-[#686864]">Shipping is complimentary on orders above Rp8.000.000.</p>
                               )}
+                              <button type="button" className="text-xs underline underline-offset-4 disabled:opacity-50" disabled={shippingRatesLoading} onClick={handleReloadShippingRates}>
+                                Muat ulang tarif
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -2255,13 +2361,13 @@ function App() {
                         <button type="button" className="border border-[#D8D8D4] px-5 py-3 text-[10px] uppercase tracking-[0.24em] disabled:opacity-30" disabled={checkoutStep === 0} onClick={() => setCheckoutStep((step) => step - 1)}>
                           Back
                         </button>
-                        <button type="button" disabled={checkoutBusy || (checkoutStep === 1 && (shippingRatesLoading || !selectedShippingRate || Boolean(shippingRatesError)))} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
+                        <button type="button" disabled={checkoutBusy || (checkoutStep === 1 && (shippingRatesLoading || shippingRatesDebouncing || !selectedShippingRate || Boolean(shippingRatesError)))} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
                           {checkoutBusy ? 'Opening payment' : checkoutStep === 2 ? 'Continue to payment' : 'Continue'}
                         </button>
                       </div>
                     </div>
                   )}
-                </div>
+                </form>
               </div>
 
               <aside className="lg:sticky lg:top-28 lg:h-fit">
@@ -2861,25 +2967,40 @@ function AccordionItem({ title, content, isOpen, onToggle }) {
   )
 }
 
-function InputField({ label, type = 'text', value, onChange, required = false, autoComplete, invalid = false, error = '' }) {
+function InputField({ label, name = '', type = 'text', value, onChange, required = false, autoComplete, invalid = false, error = '' }) {
   return (
     <label className="block">
       <span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">{label}</span>
-      <input type={type} value={value} onChange={(event) => onChange?.(event.target.value)} required={required} autoComplete={autoComplete} aria-invalid={invalid || Boolean(error)} className={`w-full border-b bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black ${invalid || error ? 'border-[#B3261E]' : 'border-[#D8D8D4]'}`} placeholder="" />
+      <input
+        name={name}
+        type={type}
+        value={value}
+        onChange={(event) => onChange?.(event.target.value)}
+        onInput={(event) => onChange?.(event.target.value)}
+        onBlur={(event) => onChange?.(event.target.value)}
+        required={required}
+        autoComplete={autoComplete}
+        aria-invalid={invalid || Boolean(error)}
+        className={`w-full border-b bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black ${invalid || error ? 'border-[#B3261E]' : 'border-[#D8D8D4]'}`}
+        placeholder=""
+      />
       {error && <span role="alert" className="mt-2 block text-xs text-[#B3261E]">{error}</span>}
     </label>
   )
 }
 
-function TextAreaField({ label, value, onChange, required = false, invalid = false, error = '' }) {
+function TextAreaField({ label, name = '', value, onChange, required = false, autoComplete = 'off', invalid = false, error = '' }) {
   return (
     <label className="block">
       <span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">{label}</span>
       <textarea
+        name={name}
         value={value}
         onChange={(event) => onChange(event.target.value)}
+        onInput={(event) => onChange(event.target.value)}
+        onBlur={(event) => onChange(event.target.value)}
         required={required}
-        autoComplete="off"
+        autoComplete={autoComplete}
         aria-invalid={invalid || Boolean(error)}
         rows={3}
         className={`w-full resize-y border-b bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black ${invalid || error ? 'border-[#B3261E]' : 'border-[#D8D8D4]'}`}
