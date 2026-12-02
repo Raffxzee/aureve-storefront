@@ -821,6 +821,14 @@ test('email verification, password reset, admin audit log, and database backup w
   })
   assert.equal(saveTracking.response.status, 200)
   assert.equal(smtpMessages.filter((message) => message.includes('TRACK-123')).length, 1)
+  const shipmentAudit = await request('/api/admin/audit-logs', { headers: { Cookie: adminCookie } })
+  const trackingAudit = shipmentAudit.body.logs.find((log) => (
+    log.action === 'shipment_tracking_updated' && log.entityId === String(shipmentOrder.id)
+  ))
+  assert.equal(trackingAudit.details.orderNumber, shipmentOrder.orderNumber)
+  assert.equal(trackingAudit.details.customerName, 'Readiness Check')
+  assert.equal(JSON.stringify(trackingAudit.details).includes(email), false)
+  assert.equal(JSON.stringify(trackingAudit.details).includes('Example Street'), false)
   const saveTrackingAgain = await request(`/api/admin/orders/${shipmentOrder.id}/shipment`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -1117,6 +1125,16 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
   const paidOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-PAID')
   const failedOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-FAILED')
   const shipmentFailureOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-SHIP-FAIL')
+  const paymentAuditLogs = await request('/api/admin/audit-logs', { headers: { Cookie: sharedAdminCookie } })
+  const paidStatusAudit = paymentAuditLogs.body.logs.find((log) => (
+    log.action === 'payment_status_changed'
+    && log.entityId === String(paidOrder.id)
+    && log.details.to === 'paid'
+  ))
+  assert.equal(paidStatusAudit.details.orderNumber, 'AUR-MIDTRANS-PAID')
+  assert.equal(paidStatusAudit.details.customerName, 'Webhook Test')
+  assert.equal(JSON.stringify(paidStatusAudit.details).includes('webhook@example.com'), false)
+  assert.equal(JSON.stringify(paidStatusAudit.details).includes('Example Street'), false)
   assert.equal(paidOrder.paymentStatus, 'paid')
   assert.equal(paidOrder.fulfillmentStatus, 'processing')
   assert.equal(paidOrder.trackingId, 'TRACKING-AUR-MIDTRANS-PAID')

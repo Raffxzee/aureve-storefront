@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   checkoutShippingFieldMessages,
   getCheckoutShippingValidationErrors,
@@ -7,18 +7,45 @@ import {
   getShippingRateErrorMessage,
 } from './shippingErrors.js'
 import {
+  AlertTriangle,
   ArrowRight,
+  Boxes,
   Check,
+  CheckCircle2,
+  ChevronDown,
   ChevronRight,
+  CircleHelp,
+  CircleX,
+  Clock3,
+  FilePlus2,
   Heart,
+  Image,
+  Mail,
+  MailWarning,
   Menu,
   Minus,
+  PackageCheck,
+  PackageX,
   Plus,
+  RefreshCw,
   Search,
+  Settings2,
   ShoppingBag,
+  SlidersHorizontal,
+  Trash2,
+  Truck,
   User,
   X,
 } from 'lucide-react'
+import {
+  formatAuditAction,
+  formatAuditActor,
+  getAuditDateKey,
+  formatAuditStatus,
+  formatAuditSummary,
+  formatAuditTime,
+  groupAuditLogsByOrder,
+} from './auditFormat.js'
 
 const SHOW_WISHLIST = true
 
@@ -274,6 +301,501 @@ function ZoomableImage({ src, alt, containerClassName }) {
   )
 }
 
+const auditCategories = [
+  { id: 'all', label: 'Semua' },
+  { id: 'orders', label: 'Pesanan' },
+  { id: 'shipping', label: 'Pengiriman' },
+  { id: 'stock', label: 'Stok' },
+  { id: 'products', label: 'Produk' },
+  { id: 'content', label: 'Konten' },
+  { id: 'settings', label: 'Pengaturan' },
+]
+
+const shippingAuditActions = new Set([
+  'shipment_created',
+  'shipment_creation_failed',
+  'shipment_email_sent',
+  'shipment_email_failed',
+  'delivery_email_sent',
+  'delivery_email_failed',
+  'shipping_status_changed',
+  'shipping_tracking_failed',
+  'shipment_tracking_updated',
+])
+
+const failedEmailActions = new Set(['shipment_email_failed', 'delivery_email_failed'])
+
+const auditIcons = {
+  AlertTriangle,
+  Boxes,
+  CheckCircle2,
+  CircleHelp,
+  CircleX,
+  Clock3,
+  FilePlus2,
+  Image,
+  Mail,
+  MailWarning,
+  PackageCheck,
+  PackageX,
+  RefreshCw,
+  Settings2,
+  Trash2,
+  Truck,
+}
+
+const auditToneClasses = {
+  success: 'border-[#596B42]/35 text-[#596B42]',
+  warning: 'border-[#8A6A32]/35 text-[#8A6A32]',
+  danger: 'border-[#8A4038]/35 text-[#8A4038]',
+  neutral: 'border-[#D8D8D4] text-[#686864]',
+}
+
+function getAuditCategory(log) {
+  if (log.entityType === 'order') {
+    return shippingAuditActions.has(log.action) ? 'shipping' : 'orders'
+  }
+  if (log.action === 'stock_adjusted') return 'stock'
+  if (log.entityType === 'product') return 'products'
+  if (['article', 'images'].includes(log.entityType)) return 'content'
+  if (log.entityType === 'site_settings') return 'settings'
+  return ''
+}
+
+function AuditHistory({ orders, onViewOrder }) {
+  const reduceMotion = useReducedMotion()
+  const today = getAuditDateKey(Date.now())
+  const [auditLogs, setAuditLogs] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [requestLimit, setRequestLimit] = useState(30)
+  const [hasMore, setHasMore] = useState(false)
+  const [visibleGroupCount, setVisibleGroupCount] = useState(10)
+  const [categoryFilter, setCategoryFilter] = useState('all')
+  const [query, setQuery] = useState('')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
+  const [issuesOnly, setIssuesOnly] = useState(false)
+  const [quickFilter, setQuickFilter] = useState('')
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [expandedOverrides, setExpandedOverrides] = useState({})
+
+  const loadAuditLogs = useCallback(async (limit = 30) => {
+    setLoading(true)
+    setError('')
+    try {
+      const { logs } = await requestJSON(`/api/admin/audit-logs?limit=${limit}`)
+      if (!Array.isArray(logs)) throw new Error('Server returned an invalid activity response.')
+      setAuditLogs(logs)
+      setRequestLimit(limit)
+      setHasMore(logs.length === limit && limit < 100)
+      return true
+    } catch (requestError) {
+      setError(requestError.message)
+      return false
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadAuditLogs(30)
+  }, [loadAuditLogs])
+
+  const allGroups = groupAuditLogsByOrder(auditLogs)
+  const filteredGroups = allGroups.flatMap((group) => {
+    const matchingOrder = orders.find((item) => (
+      String(item.id) === String(group.orderId) || item.orderNumber === group.orderNumber
+    ))
+    const categoryLogs = group.logs.filter((log) => (
+      categoryFilter === 'all' || getAuditCategory(log) === categoryFilter
+    ))
+    const dateLogs = categoryLogs.filter((log) => {
+      const day = getAuditDateKey(log.createdAt)
+      return (!dateFrom || day >= dateFrom) && (!dateTo || day <= dateTo)
+    })
+    const quickLogs = dateLogs.filter((log) => {
+      if (quickFilter === 'ordersToday') return getAuditCategory(log) === 'orders' && getAuditDateKey(log.createdAt) === today
+      if (quickFilter === 'shipmentsToday') return log.action === 'shipment_created' && getAuditDateKey(log.createdAt) === today
+      if (quickFilter === 'emailFailures') return failedEmailActions.has(log.action)
+      return true
+    })
+    if (!quickLogs.length) return []
+    if ((issuesOnly || quickFilter === 'issues') && !group.hasDanger) return []
+
+    const searchText = [
+      group.orderNumber,
+      group.customerName,
+      matchingOrder?.orderNumber,
+      matchingOrder?.customerName,
+      ...group.logs.flatMap((log) => [
+        log.details?.orderNumber,
+        log.details?.customerName,
+        log.details?.trackingNumber,
+        log.details?.waybillId,
+      ]),
+    ].filter(Boolean).join(' ').toLowerCase()
+    if (query.trim() && !searchText.includes(query.trim().toLowerCase())) return []
+
+    return [{ ...group, logs: quickFilter === 'issues' || issuesOnly ? group.logs : quickLogs }]
+  })
+
+  const todayOrderKeys = new Set(auditLogs
+    .filter((log) => log.entityType === 'order' && getAuditDateKey(log.createdAt) === today)
+    .map((log) => log.details?.orderNumber || log.entityId)
+    .filter(Boolean))
+  const todayShipmentKeys = new Set(auditLogs
+    .filter((log) => log.action === 'shipment_created' && getAuditDateKey(log.createdAt) === today)
+    .map((log) => log.details?.orderNumber || log.entityId)
+    .filter(Boolean))
+  const attentionCount = auditLogs.filter((log) => formatAuditAction(log.action).tone === 'danger').length
+  const emailFailureCount = auditLogs.filter((log) => failedEmailActions.has(log.action)).length
+  const displayedGroups = filteredGroups.slice(0, visibleGroupCount)
+
+  const resetFilters = () => {
+    setCategoryFilter('all')
+    setQuery('')
+    setDateFrom('')
+    setDateTo('')
+    setIssuesOnly(false)
+    setQuickFilter('')
+    setVisibleGroupCount(10)
+  }
+
+  const applyQuickFilter = (filter) => {
+    setCategoryFilter('all')
+    setQuery('')
+    setDateFrom('')
+    setDateTo('')
+    setIssuesOnly(false)
+    setQuickFilter(filter)
+    if (filter === 'ordersToday') {
+      setCategoryFilter('orders')
+      setDateFrom(today)
+      setDateTo(today)
+    } else if (filter === 'shipmentsToday') {
+      setCategoryFilter('shipping')
+      setDateFrom(today)
+      setDateTo(today)
+    } else if (filter === 'issues') {
+      setIssuesOnly(true)
+    } else if (filter === 'emailFailures') {
+      setCategoryFilter('shipping')
+    }
+    setVisibleGroupCount(10)
+  }
+
+  const loadMore = async () => {
+    if (visibleGroupCount < filteredGroups.length) {
+      setVisibleGroupCount((count) => count + 10)
+      return
+    }
+    if (!hasMore || loading) return
+    const nextLimit = Math.min(requestLimit + 30, 100)
+    if (await loadAuditLogs(nextLimit)) setVisibleGroupCount((count) => count + 10)
+  }
+
+  const activeChips = [
+    ...(quickFilter ? [{
+      id: 'quick',
+      label: {
+        ordersToday: 'Pesanan hari ini',
+        shipmentsToday: 'Resi baru hari ini',
+        issues: 'Hanya masalah',
+        emailFailures: 'Email gagal',
+      }[quickFilter],
+      clear: () => {
+        setQuickFilter('')
+        setIssuesOnly(false)
+        if (quickFilter === 'ordersToday' || quickFilter === 'shipmentsToday') {
+          setDateFrom('')
+          setDateTo('')
+          setCategoryFilter('all')
+        }
+        if (quickFilter === 'emailFailures') setCategoryFilter('all')
+        setVisibleGroupCount(10)
+      },
+    }] : []),
+    ...(categoryFilter !== 'all' && !quickFilter ? [{
+      id: 'category',
+      label: `Kelompok: ${auditCategories.find(({ id }) => id === categoryFilter)?.label || categoryFilter}`,
+      clear: () => { setCategoryFilter('all'); setVisibleGroupCount(10); },
+    }] : []),
+    ...(query ? [{ id: 'query', label: `Cari: ${query}`, clear: () => { setQuery(''); setVisibleGroupCount(10); } }] : []),
+    ...(dateFrom && quickFilter === '' ? [{ id: 'dateFrom', label: `Dari: ${dateFrom}`, clear: () => { setDateFrom(''); setVisibleGroupCount(10); } }] : []),
+    ...(dateTo && quickFilter === '' ? [{ id: 'dateTo', label: `Sampai: ${dateTo}`, clear: () => { setDateTo(''); setVisibleGroupCount(10); } }] : []),
+    ...(issuesOnly && quickFilter !== 'issues' ? [{
+      id: 'issuesOnly',
+      label: 'Hanya masalah',
+      clear: () => { setIssuesOnly(false); setVisibleGroupCount(10); },
+    }] : []),
+  ]
+
+  const refreshAudit = async () => {
+    setVisibleGroupCount(10)
+    await loadAuditLogs(30)
+  }
+
+  return (
+    <section aria-label="Admin activity history">
+      <div className="mb-6 border-b border-[#D8D8D4] pb-4">
+        <p className="nav-label text-[#8A8A86]">Security & operations</p>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="font-display text-4xl">Riwayat Aktivitas</h2>
+            <p className="mt-2 text-sm text-[#686864]">Ringkasan perubahan pesanan, pengiriman, stok, dan pengaturan toko.</p>
+          </div>
+          <button type="button" disabled={loading} className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em] text-[#686864] disabled:opacity-50" onClick={refreshAudit}>
+            Muat ulang
+          </button>
+        </div>
+      </div>
+
+      <div className="mb-8 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {[
+          { id: 'ordersToday', label: 'Pesanan hari ini', count: todayOrderKeys.size, icon: CheckCircle2 },
+          { id: 'shipmentsToday', label: 'Resi baru hari ini', count: todayShipmentKeys.size, icon: PackageCheck },
+          { id: 'issues', label: 'Perlu perhatian', count: attentionCount, icon: AlertTriangle },
+          { id: 'emailFailures', label: 'Email gagal', count: emailFailureCount, icon: MailWarning },
+        ].map(({ id, label, count, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={quickFilter === id}
+            className={`border bg-white p-4 text-left transition-colors hover:bg-[#F7F7F5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#686864] ${quickFilter === id ? 'border-[#686864]' : 'border-[#D8D8D4]'}`}
+            onClick={() => applyQuickFilter(quickFilter === id ? '' : id)}
+          >
+            <span className="flex items-center justify-between gap-3 text-[#686864]">
+              <span className="nav-label">{label}</span>
+              <Icon aria-hidden="true" className="h-4 w-4" />
+            </span>
+            <span className="mt-3 block font-display text-3xl">{count}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="sticky top-20 z-20 mb-6 border-y border-[#D8D8D4] bg-[#F7F7F5]/95 py-3 backdrop-blur-sm">
+        <button
+          type="button"
+          aria-expanded={filtersOpen}
+          className="mb-3 flex w-full items-center justify-between text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#686864] md:hidden"
+          onClick={() => setFiltersOpen((open) => !open)}
+        >
+          <span className="inline-flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-[#686864]">
+            <SlidersHorizontal aria-hidden="true" className="h-4 w-4" />
+            Filter aktivitas
+          </span>
+          <ChevronDown aria-hidden="true" className={`h-4 w-4 transition-transform ${filtersOpen ? 'rotate-180' : ''}`} />
+        </button>
+        <div className={`${filtersOpen ? 'grid' : 'hidden'} gap-3 md:grid md:grid-cols-[1fr_1.2fr_auto_auto_auto] md:items-end`}>
+          <fieldset>
+            <legend className="mb-2 text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Kelompok</legend>
+            <div className="flex flex-wrap gap-1.5">
+              {auditCategories.map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={categoryFilter === id}
+                  className={`border px-2.5 py-2 text-[10px] tracking-wide focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#686864] ${categoryFilter === id ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white text-[#686864]'}`}
+                  onClick={() => { setCategoryFilter(id); setQuickFilter(''); setVisibleGroupCount(10); }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+          <label className="block">
+            <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Cari pesanan, pelanggan, resi</span>
+            <span className="flex items-center gap-2 border border-[#D8D8D4] bg-white px-3">
+              <Search aria-hidden="true" className="h-4 w-4 text-[#8A8A86]" />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => { setQuery(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }}
+                placeholder="Nomor order, nama, atau resi"
+                className="min-w-0 flex-1 bg-transparent py-2.5 text-sm outline-none"
+              />
+            </span>
+          </label>
+          <label className="block">
+            <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Dari tanggal</span>
+            <input type="date" value={dateFrom} onChange={(event) => { setDateFrom(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
+          </label>
+          <label className="block">
+            <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Sampai tanggal</span>
+            <input type="date" value={dateTo} onChange={(event) => { setDateTo(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
+          </label>
+          <label className="flex items-center gap-2 border border-[#D8D8D4] bg-white px-3 py-2.5 text-xs text-[#686864] md:justify-center">
+            <input type="checkbox" checked={issuesOnly} onChange={(event) => { setIssuesOnly(event.target.checked); setQuickFilter(''); setVisibleGroupCount(10); }} className="accent-[#686864]" />
+            Hanya masalah
+          </label>
+        </div>
+        {(activeChips.length > 0) && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {activeChips.map(({ id, label, clear }) => (
+              <button
+                key={id}
+                type="button"
+                className="inline-flex items-center gap-2 border border-[#D8D8D4] bg-white px-2.5 py-1.5 text-[10px] text-[#686864] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#686864]"
+                onClick={clear}
+              >
+                {label}
+                <X aria-hidden="true" className="h-3 w-3" />
+              </button>
+            ))}
+            <button type="button" className="text-[10px] uppercase tracking-[0.14em] text-[#686864] underline underline-offset-4 focus-visible:outline focus-visible:outline-2" onClick={resetFilters}>
+              Atur ulang filter
+            </button>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-3 border border-[#8A4038]/35 bg-white px-4 py-3 text-sm text-[#8A4038]">
+          <span>Riwayat aktivitas belum dapat dimuat. {error}</span>
+          <button type="button" disabled={loading} className="border border-[#D8D8D4] px-3 py-2 text-[10px] uppercase tracking-[0.14em] disabled:opacity-50" onClick={() => loadAuditLogs(requestLimit)}>
+            Coba lagi
+          </button>
+        </div>
+      )}
+
+      {loading && auditLogs.length === 0 ? (
+        <div aria-label="Memuat riwayat aktivitas" aria-busy="true" className="space-y-4">
+          {[0, 1, 2].map((item) => (
+            <div key={item} className="border border-[#D8D8D4] bg-white p-5 motion-safe:animate-pulse">
+              <div className="h-5 w-40 bg-[#E8E7E2]" />
+              <div className="mt-3 h-3 w-56 bg-[#E8E7E2]" />
+              <div className="mt-6 h-12 border-l-2 border-[#E8E7E2] pl-4">
+                <div className="h-3 w-48 bg-[#E8E7E2]" />
+                <div className="mt-2 h-3 w-72 max-w-full bg-[#E8E7E2]" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : error && auditLogs.length === 0 ? null : filteredGroups.length === 0 ? (
+        <p className="border border-[#D8D8D4] bg-white px-5 py-10 text-center text-sm text-[#686864]">
+          Belum ada aktivitas yang cocok dengan filter ini.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {displayedGroups.map((group) => {
+            const order = orders.find((item) => (
+              String(item.id) === String(group.orderId) || item.orderNumber === group.orderNumber
+            ))
+            const orderNumber = group.orderNumber
+            const isOpen = expandedOverrides[group.key] ?? group.hasDanger
+            const paymentStatus = order?.paymentStatus
+              || [...group.logs].reverse().find((log) => log.action === 'payment_status_changed')?.details?.to
+            const shippingStatus = order?.shippingStatus
+              || order?.fulfillmentStatus
+              || [...group.logs].reverse().find((log) => log.action === 'shipping_status_changed')?.details?.to
+            const customerName = group.customerName || order?.customerName
+
+            return (
+              <motion.article
+                key={group.key}
+                initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: reduceMotion ? 0 : 0.18 }}
+                className="border border-[#D8D8D4] bg-white"
+              >
+                <div className="flex flex-col gap-4 p-4 sm:flex-row sm:items-start sm:justify-between sm:p-5">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    className="min-w-0 flex-1 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#686864]"
+                    onClick={() => setExpandedOverrides((current) => ({ ...current, [group.key]: !isOpen }))}
+                  >
+                    <span className="flex items-start justify-between gap-3">
+                      <span className="min-w-0">
+                        <span className="block truncate font-display text-2xl sm:text-3xl">
+                          {orderNumber || (group.orderId ? `Order #${group.orderId}` : 'Umum')}
+                        </span>
+                        {customerName && <span className="mt-1 block text-sm text-[#686864]">{customerName}</span>}
+                      </span>
+                      {isOpen
+                        ? <ChevronDown aria-hidden="true" className="mt-1 h-4 w-4 shrink-0 text-[#686864]" />
+                        : <ChevronRight aria-hidden="true" className="mt-1 h-4 w-4 shrink-0 text-[#686864]" />}
+                    </span>
+                    <span className="mt-3 flex flex-wrap gap-2">
+                      {paymentStatus && (
+                        <span className="border border-[#D8D8D4] px-2 py-1 text-[9px] uppercase tracking-[0.12em] text-[#686864]">
+                          Pembayaran · {formatAuditStatus(paymentStatus, 'payment')}
+                        </span>
+                      )}
+                      {shippingStatus && (
+                        <span className="border border-[#D8D8D4] px-2 py-1 text-[9px] uppercase tracking-[0.12em] text-[#686864]">
+                          Pengiriman · {formatAuditStatus(shippingStatus, order?.shippingStatus ? 'shipping' : 'order')}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  {group.orderId && (
+                    <button
+                      type="button"
+                      className="w-fit shrink-0 border border-[#D8D8D4] px-3 py-2 text-[10px] uppercase tracking-[0.14em] text-[#686864] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#686864]"
+                      onClick={() => onViewOrder({ ...group, orderNumber })}
+                    >
+                      Lihat order
+                    </button>
+                  )}
+                </div>
+                {isOpen && (
+                  <ol className="space-y-3 border-t border-[#D8D8D4] bg-[#F7F7F5] px-4 py-5 sm:px-5">
+                    {group.logs.map((log) => {
+                      const action = formatAuditAction(log.action)
+                      const Icon = auditIcons[action.icon] || CircleHelp
+                      const summary = formatAuditSummary(log)
+                      return (
+                        <li key={log.id} className={`relative ml-2 border-l-2 py-1 pl-4 ${action.tone === 'danger' ? 'border-[#8A4038]' : 'border-[#D8D8D4]'}`}>
+                          <span className={`absolute -left-[13px] top-1 flex h-6 w-6 items-center justify-center border bg-[#F7F7F5] ${auditToneClasses[action.tone]}`}>
+                            <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+                          </span>
+                          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                            <h3 className={`inline-flex border px-2 py-1 text-[10px] font-medium uppercase tracking-[0.12em] ${auditToneClasses[action.tone]}`}>
+                              {action.label}
+                            </h3>
+                            <time className="text-[10px] tracking-wide text-[#686864]" dateTime={log.createdAt}>{formatAuditTime(log.createdAt)}</time>
+                          </div>
+                          <p className="mt-1 text-xs text-[#686864]">{formatAuditActor(log)}</p>
+                          {summary && <p className="mt-2 text-sm text-[#333330]">{summary}</p>}
+                          <details className="mt-2 max-w-2xl">
+                            <summary className="w-fit cursor-pointer text-[10px] uppercase tracking-[0.14em] text-[#686864] underline underline-offset-4 focus-visible:outline focus-visible:outline-2">
+                              Detail teknis
+                            </summary>
+                            <pre className="mt-2 max-h-48 overflow-auto border border-[#D8D8D4] bg-[#F1F0EB] p-3 font-mono text-[10px] leading-relaxed text-[#686864]">
+                              {JSON.stringify(log.details || {}, null, 2)}
+                            </pre>
+                          </details>
+                        </li>
+                      )
+                    })}
+                  </ol>
+                )}
+              </motion.article>
+            )
+          })}
+        </div>
+      )}
+      {loading && auditLogs.length > 0 && (
+        <p role="status" className="mt-3 text-xs text-[#686864]">Memuat aktivitas tambahan…</p>
+      )}
+      {(visibleGroupCount < filteredGroups.length || hasMore) && (
+        <div className="mt-6 text-center">
+          <button
+            type="button"
+            disabled={loading}
+            className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.18em] text-[#686864] hover:bg-[#F7F7F5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#686864] disabled:opacity-50"
+            onClick={loadMore}
+          >
+            {loading ? 'Memuat' : 'Muat lebih'}
+          </button>
+        </div>
+      )}
+    </section>
+  )
+}
+
 function getCheckoutAddress(form) {
   return {
     name: `${form.firstName} ${form.lastName}`.trim(),
@@ -353,13 +875,11 @@ function App() {
   const [adminProducts, setAdminProducts] = useState([])
   const [adminArticles, setAdminArticles] = useState([])
   const [adminOrders, setAdminOrders] = useState([])
-  const [adminAuditLogs, setAdminAuditLogs] = useState([])
   const [inventoryDraft, setInventoryDraft] = useState({})
   const [shipmentDraft, setShipmentDraft] = useState({})
   const [adminProductQuery, setAdminProductQuery] = useState('')
   const [adminOrderQuery, setAdminOrderQuery] = useState('')
   const [adminOrderStatusFilter, setAdminOrderStatusFilter] = useState('all')
-  const [adminAuditFilter, setAdminAuditFilter] = useState('all')
   const [lowStockOnly, setLowStockOnly] = useState(false)
   const [expandedOrderId, setExpandedOrderId] = useState(null)
   const [cmsLoading, setCmsLoading] = useState(false)
@@ -374,6 +894,7 @@ function App() {
   const [articleDraft, setArticleDraft] = useState({ category: '', title: '', image: '', alt: '', excerpt: '', body: '', status: 'draft' })
   const productFormRef = useRef(null)
   const articleFormRef = useRef(null)
+  const adminOrdersRef = useRef(null)
   const checkoutFormRef = useRef(null)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
   const lastRatesRequestKeyRef = useRef('')
@@ -685,14 +1206,12 @@ function App() {
       requestJSON('/api/admin/products'),
       requestJSON('/api/admin/articles'),
       requestJSON('/api/admin/orders'),
-      requestJSON('/api/admin/audit-logs?limit=100'),
     ])
-      .then(([{ products }, { articles: cmsArticles }, { orders }, { logs }]) => {
+      .then(([{ products }, { articles: cmsArticles }, { orders }]) => {
         if (cancelled) return
         setAdminProducts(products)
         setAdminArticles(cmsArticles)
         setAdminOrders(orders)
-        setAdminAuditLogs(logs)
         setCmsError('')
       })
       .catch((requestError) => {
@@ -1286,22 +1805,36 @@ function App() {
     setCmsError('')
     setCmsNotice('')
     try {
-      const [{ products }, { articles: cmsArticles }, { orders }, { logs }] = await Promise.all([
+      const [{ products }, { articles: cmsArticles }, { orders }] = await Promise.all([
         requestJSON('/api/admin/products'),
         requestJSON('/api/admin/articles'),
         requestJSON('/api/admin/orders'),
-        requestJSON('/api/admin/audit-logs?limit=100'),
       ])
       setAdminProducts(products)
       setAdminArticles(cmsArticles)
       setAdminOrders(orders)
-      setAdminAuditLogs(logs)
       setCmsNotice('CMS data refreshed.')
     } catch (requestError) {
       setCmsError(requestError.message)
     } finally {
       setCmsLoading(false)
     }
+  }
+
+  const viewOrderFromAudit = (group) => {
+    const order = adminOrders.find((item) => (
+      String(item.id) === String(group.orderId) || item.orderNumber === group.orderNumber
+    ))
+    setAdminOrderQuery(group.orderNumber || order?.orderNumber || '')
+    setAdminOrderStatusFilter('all')
+    setExpandedOrderId(order?.id || null)
+    setAdminTab('orders')
+    window.requestAnimationFrame(() => {
+      adminOrdersRef.current?.scrollIntoView({
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        block: 'start',
+      })
+    })
   }
 
   const saveInventory = async (product) => {
@@ -2336,7 +2869,7 @@ function App() {
                 )}
 
                 {adminTab === 'orders' && (
-                  <section aria-label="Order management">
+                  <section ref={adminOrdersRef} id="admin-orders" aria-label="Order management" className="scroll-mt-24">
                     <div className="mb-4 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-3">
                       <div><p className="nav-label text-[#8A8A86]">Store operations</p><h2 className="font-display text-4xl">Orders</h2></div>
                       <div className="flex gap-2">
@@ -2523,40 +3056,7 @@ function App() {
                 )}
 
                 {adminTab === 'audit' && (
-                  <section aria-label="Admin activity log">
-                    <div className="mb-4 flex items-end justify-between border-b border-[#D8D8D4] pb-3">
-                      <div><p className="nav-label text-[#8A8A86]">Security & operations</p><h2 className="font-display text-4xl">Activity</h2></div>
-                      <button type="button" className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em]" onClick={refreshCms}>Refresh</button>
-                    </div>
-                    <label className="mb-4 block max-w-sm">
-                      <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Filter event type</span>
-                      <select value={adminAuditFilter} onChange={(event) => setAdminAuditFilter(event.target.value)} className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-sm">
-                        <option value="all">All activity</option>
-                        {auditEventTypes.map((action) => <option key={action} value={action}>{action.replaceAll('_', ' ')}</option>)}
-                      </select>
-                    </label>
-                    {filteredAuditLogs.length === 0 ? (
-                      <p className="py-10 text-sm text-[#686864]">No activity recorded yet.</p>
-                    ) : (
-                      <div className="divide-y divide-[#D8D8D4]">
-                        {filteredAuditLogs.map((log) => (
-                          <article key={log.id} className="grid gap-3 py-4 md:grid-cols-[180px_180px_1fr]">
-                            <time className="text-xs text-[#686864]" dateTime={log.createdAt}>{new Date(log.createdAt).toLocaleString('id-ID')}</time>
-                            <div>
-                              <p className="text-sm font-medium">{log.action}</p>
-                              <p className="mt-1 text-xs text-[#686864]">{log.entityType}{log.entityId ? ` #${log.entityId}` : ''}</p>
-                            </div>
-                            <div>
-                              <p className="text-xs text-[#686864]">{log.actorEmail}</p>
-                              {Object.keys(log.details || {}).length > 0 && (
-                                <pre className="mt-2 whitespace-pre-wrap break-all text-xs text-[#686864]">{JSON.stringify(log.details, null, 2)}</pre>
-                              )}
-                            </div>
-                          </article>
-                        ))}
-                      </div>
-                    )}
-                  </section>
+                  <AuditHistory orders={adminOrders} onViewOrder={viewOrderFromAudit} />
                 )}
               </>
             )}
@@ -2849,21 +3349,6 @@ function App() {
       order.trackingNumber,
     ].filter(Boolean).join(' ').toLowerCase().includes(adminOrderQuery.toLowerCase())
   ))
-  const auditEventTypes = [
-    'shipment_created',
-    'shipment_creation_failed',
-    'shipment_email_sent',
-    'shipment_email_failed',
-    'delivery_email_sent',
-    'delivery_email_failed',
-    'shipping_status_changed',
-    'shipping_tracking_failed',
-    'shipment_tracking_updated',
-  ]
-  const filteredAuditLogs = adminAuditFilter === 'all'
-    ? adminAuditLogs
-    : adminAuditLogs.filter((log) => log.action === adminAuditFilter)
-
   return (
     <div className="min-h-screen bg-[#F7F7F5] text-black">
       <header className={`fixed inset-x-0 top-0 z-50 border-b border-transparent transition-all duration-300 ${isHeaderSolid ? 'border-[#D8D8D4] bg-white/95 text-black shadow-[0_10px_30px_rgba(0,0,0,0.04)] backdrop-blur-sm' : 'bg-transparent text-white'}`}>

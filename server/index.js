@@ -703,17 +703,43 @@ function createOneTimeToken(tableName, userId, expiresAt) {
 }
 
 function recordSystemAudit(actorEmail, action, entityType, entityId = null, details = {}) {
+  const auditDetails = addOrderAuditContext(entityType, entityId, details)
   database.prepare(`
     INSERT INTO admin_audit_logs (actor_email, action, entity_type, entity_id, details)
     VALUES (?, ?, ?, ?, ?)
-  `).run(actorEmail, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(details))
+  `).run(actorEmail, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(auditDetails))
+}
+
+function addOrderAuditContext(entityType, entityId, details) {
+  const auditDetails = details && typeof details === 'object' && !Array.isArray(details) ? details : {}
+  if (entityType !== 'order' || entityId == null) return auditDetails
+
+  const order = database.prepare(`
+    SELECT order_number AS orderNumber, shipping_address AS shippingAddress
+    FROM orders WHERE id = ?
+  `).get(entityId)
+  if (!order) return auditDetails
+
+  let customerName = ''
+  try {
+    const address = JSON.parse(order.shippingAddress)
+    customerName = typeof address?.name === 'string' ? address.name.trim() : ''
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+  }
+  return {
+    ...auditDetails,
+    orderNumber: order.orderNumber,
+    ...(customerName ? { customerName } : {}),
+  }
 }
 
 const recordAdminAudit = (request, action, entityType, entityId = null, details = {}) => {
+  const auditDetails = addOrderAuditContext(entityType, entityId, details)
   database.prepare(`
     INSERT INTO admin_audit_logs (actor_email, action, entity_type, entity_id, details)
     VALUES (?, ?, ?, ?, ?)
-  `).run(request.user.email, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(details))
+  `).run(request.user.email, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(auditDetails))
 }
 
 const shipmentEmailInProgress = new Set()
