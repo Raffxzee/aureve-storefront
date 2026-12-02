@@ -63,8 +63,14 @@ function assertShippingConfig(config) {
   return new URL(config.baseUrl).origin
 }
 
-async function requestBiteship(path, { method = 'POST', body, config, fetchImpl = fetch }) {
-  const baseUrl = assertShippingConfig(config)
+async function requestBiteship(path, {
+  method = 'POST',
+  body,
+  config,
+  fetchImpl = fetch,
+  purpose = 'rates',
+} = {}) {
+  const baseUrl = purpose === 'tracking' ? assertTrackingConfig(config) : assertShippingConfig(config)
   let response
   try {
     response = await fetchImpl(`${baseUrl}${path}`, {
@@ -78,7 +84,10 @@ async function requestBiteship(path, { method = 'POST', body, config, fetchImpl 
       signal: AbortSignal.timeout(config.timeoutMs || defaultTimeoutMs),
     })
   } catch (error) {
-    const requestError = shippingError('Tarif tidak bisa dimuat. Coba lagi.', 502)
+    const requestError = shippingError(
+      purpose === 'tracking' ? 'Penyedia pengiriman gagal memeriksa status pelacakan.' : 'Tarif tidak bisa dimuat. Coba lagi.',
+      502,
+    )
     requestError.code = error.name === 'TimeoutError' || error.name === 'AbortError'
       ? 'SHIPPING_TIMEOUT'
       : 'SHIPPING_NETWORK_ERROR'
@@ -95,6 +104,118 @@ async function requestBiteship(path, { method = 'POST', body, config, fetchImpl 
     throw shippingError('Penyedia pengiriman mengembalikan respons yang tidak valid.', 502)
   }
   return { response, result }
+}
+
+function assertTrackingConfig(config) {
+  const missingFields = []
+  if (typeof config?.apiKey !== 'string' || !config.apiKey.trim()) missingFields.push('SHIPPING_API_KEY')
+  if (typeof config?.baseUrl !== 'string' || !config.baseUrl.trim()) {
+    missingFields.push('SHIPPING_BASE_URL')
+  } else {
+    try {
+      const baseUrl = new URL(config.baseUrl)
+      const allowedProtocols = config.allowInsecureHttp ? ['https:', 'http:'] : ['https:']
+      if (!allowedProtocols.includes(baseUrl.protocol)) missingFields.push('SHIPPING_BASE_URL')
+    } catch {
+      missingFields.push('SHIPPING_BASE_URL')
+    }
+  }
+  if (missingFields.length) {
+    throw shippingError('Pelacakan pengiriman belum dikonfigurasi. Hubungi admin.', 503, missingFields)
+  }
+  return new URL(config.baseUrl).origin
+}
+
+export function mapBiteshipTrackingStatus(status) {
+  if (typeof status !== 'string') return 'unknown'
+  const normalized = status.trim().replace(/[\s-]+/g, '_').toLowerCase()
+  if (['picked', 'picked_up', 'pickedup'].includes(normalized)) return 'picked_up'
+  if (['in_transit', 'intransit', 'dropping_off', 'droppingoff'].includes(normalized)) return 'in_transit'
+  if (normalized === 'delivered') return 'delivered'
+  if (normalized === 'returned') return 'returned'
+  if (['cancelled', 'canceled'].includes(normalized)) return 'cancelled'
+  return 'unknown'
+}
+
+export async function getShipmentStatus(trackingId, { config, fetchImpl } = {}) {
+  if (typeof trackingId !== 'string' || !trackingId.trim()) {
+    throw shippingError('Nomor pelacakan penyedia tidak valid.', 400)
+  }
+  const { response, result } = await requestBiteship(
+    `/v1/trackings/${encodeURIComponent(trackingId)}`,
+    { config, fetchImpl, method: 'GET', purpose: 'tracking' },
+  )
+  if (!response.ok || result.success !== true || typeof result.status !== 'string') {
+    throw shippingError('Penyedia pengiriman gagal memeriksa status pelacakan.', 502)
+  }
+  return mapBiteshipTrackingStatus(result.status)
+}
+
+export async function refreshPendingShipmentStatuses(database, {
+  config,
+  now = Date.now(),
+  intervalMinutes = 30,
+  limit = 20,
+  fetchImpl,
+  onDelivered,
+  onStatusChange,
+  onError,
+} = {}) {
+  const checkedAt = new Date(now).toISOString()
+  const oldestAllowedCheck = new Date(now - intervalMinutes * 60 * 1000).toISOString()
+  const orders = database.prepare(`
+    SELECT id, order_number AS orderNumber, tracking_id AS trackingId,
+      shipping_status AS shippingStatus
+    FROM orders
+    WHERE tracking_number IS NOT NULL AND tracking_id IS NOT NULL
+      AND COALESCE(shipping_status, '') NOT IN ('delivered', 'returned', 'cancelled')
+      AND (shipping_last_checked_at IS NULL OR shipping_last_checked_at <= ?)
+    ORDER BY id
+    LIMIT ?
+  `).all(oldestAllowedCheck, Math.min(20, Math.max(1, limit)))
+  let updated = 0
+  const updateCheckedAt = database.prepare(`
+    UPDATE orders SET shipping_last_checked_at = ? WHERE id = ?
+  `)
+  const updateStatus = database.prepare(`
+    UPDATE orders
+    SET shipping_status = ?, shipping_status_updated_at = ?, shipping_last_checked_at = ?
+    WHERE id = ?
+  `)
+
+  for (const order of orders) {
+    try {
+      const status = await getShipmentStatus(order.trackingId, { config, fetchImpl })
+      if (status === 'unknown') {
+        updateCheckedAt.run(checkedAt, order.id)
+        continue
+      }
+      if (status !== order.shippingStatus) {
+        updateStatus.run(status, checkedAt, checkedAt, order.id)
+        updated += 1
+        if (onStatusChange) {
+          try {
+            await onStatusChange(order, order.shippingStatus, status)
+          } catch {
+            console.error('Shipment status change could not be recorded.')
+          }
+        }
+        if (status === 'delivered' && onDelivered) await onDelivered(order)
+      } else {
+        updateCheckedAt.run(checkedAt, order.id)
+      }
+    } catch (error) {
+      updateCheckedAt.run(checkedAt, order.id)
+      if (onError) {
+        try {
+          await onError(order, error)
+        } catch {
+          console.error('Shipment tracking error could not be recorded.')
+        }
+      }
+    }
+  }
+  return { checked: orders.length, updated }
 }
 
 function toBiteshipItems(items) {
@@ -215,6 +336,7 @@ export async function createShipment(order, { config, fetchImpl }) {
       carrier: courierCompany,
       trackingNumber: result.details.waybill_id,
       trackingUrl: 'https://track.biteship.com/',
+      trackingId: null,
     }
   }
   const courier = result.courier
@@ -235,5 +357,6 @@ export async function createShipment(order, { config, fetchImpl }) {
     carrier: typeof courier.company === 'string' ? courier.company : courierCompany,
     trackingNumber: courier.waybill_id,
     trackingUrl: parsedTrackingUrl.toString(),
+    trackingId: typeof courier.tracking_id === 'string' && courier.tracking_id ? courier.tracking_id : null,
   }
 }

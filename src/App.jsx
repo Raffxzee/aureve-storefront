@@ -211,6 +211,19 @@ const formatPrice = (price, currency = 'IDR') =>
     maximumFractionDigits: 0,
   }).format(price)
 
+const getAdminOrderCategory = (order) => {
+  if (['cancelled', 'expired', 'failed'].includes(order.paymentStatus) || order.fulfillmentStatus === 'cancelled') {
+    return 'cancelled'
+  }
+  if (['pending', 'sandbox_pending'].includes(order.paymentStatus)) return 'unpaid'
+  if (order.shippingStatus === 'delivered' || order.fulfillmentStatus === 'delivered') return 'delivered'
+  if (['picked_up', 'in_transit'].includes(order.shippingStatus) || order.fulfillmentStatus === 'shipped') {
+    return 'in_transit'
+  }
+  if (order.paymentStatus === 'paid') return 'to_ship'
+  return 'unpaid'
+}
+
 async function requestJSON(url, options = {}) {
   const response = await fetch(url, {
     ...options,
@@ -345,6 +358,9 @@ function App() {
   const [shipmentDraft, setShipmentDraft] = useState({})
   const [adminProductQuery, setAdminProductQuery] = useState('')
   const [adminOrderQuery, setAdminOrderQuery] = useState('')
+  const [adminOrderStatusFilter, setAdminOrderStatusFilter] = useState('all')
+  const [adminAuditFilter, setAdminAuditFilter] = useState('all')
+  const [lowStockOnly, setLowStockOnly] = useState(false)
   const [expandedOrderId, setExpandedOrderId] = useState(null)
   const [cmsLoading, setCmsLoading] = useState(false)
   const [cmsSaving, setCmsSaving] = useState(false)
@@ -352,6 +368,7 @@ function App() {
   const [cmsError, setCmsError] = useState('')
   const [cmsNotice, setCmsNotice] = useState('')
   const [editingProductId, setEditingProductId] = useState(null)
+  const [productPackageErrors, setProductPackageErrors] = useState({})
   const [editingArticleId, setEditingArticleId] = useState(null)
   const [productDraft, setProductDraft] = useState({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
   const [articleDraft, setArticleDraft] = useState({ category: '', title: '', image: '', alt: '', excerpt: '', body: '', status: 'draft' })
@@ -1073,6 +1090,7 @@ function App() {
 
   const editProduct = (product) => {
     setEditingProductId(product.id)
+    setProductPackageErrors({})
     setProductDraft({
       name: product.name,
       price: String(product.price),
@@ -1094,11 +1112,26 @@ function App() {
 
   const resetProductDraft = () => {
     setEditingProductId(null)
+    setProductPackageErrors({})
     setProductDraft({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
   }
 
   const saveProduct = async (event) => {
     event.preventDefault()
+    const packageErrors = Object.fromEntries([
+      ['weightGrams', 'Package weight (grams)'],
+      ['lengthCm', 'Package length (cm)'],
+      ['widthCm', 'Package width (cm)'],
+      ['heightCm', 'Package height (cm)'],
+    ].flatMap(([field, label]) => {
+      const value = Number(productDraft[field])
+      const maximum = field === 'weightGrams' ? 1000000 : 500
+      return Number.isSafeInteger(value) && value >= 1 && value <= maximum
+        ? []
+        : [[field, `${label} is required and must be a whole number.`]]
+    }))
+    setProductPackageErrors(packageErrors)
+    if (Object.keys(packageErrors).length) return
     setCmsSaving(true)
     setCmsError('')
     setCmsNotice('')
@@ -1300,6 +1333,37 @@ function App() {
     }
   }
 
+  const adjustInventory = async (product, size, delta) => {
+    const expectedStockBySize = { ...product.stockBySize }
+    const nextQuantity = (expectedStockBySize[size] || 0) + delta
+    if (nextQuantity < 0 || nextQuantity > 100000) return
+    const stockBySize = { ...expectedStockBySize, [size]: nextQuantity }
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const { product: updatedProduct } = await requestJSON(`/api/admin/products/${product.id}/inventory`, {
+        method: 'PATCH',
+        body: JSON.stringify({ stockBySize, expectedStockBySize }),
+      })
+      setAdminProducts((current) => current.map((item) => item.id === product.id ? updatedProduct : item))
+      setInventoryDraft((current) => ({ ...current, [product.id]: updatedProduct.stockBySize }))
+      setCmsNotice(`Stock updated for ${product.name}, size ${size}.`)
+      const { products } = await requestJSON('/api/products')
+      setProductCatalog(products)
+    } catch (requestError) {
+      if (requestError.status === 409 && requestError.data?.currentStockBySize) {
+        setAdminProducts((current) => current.map((item) => item.id === product.id
+          ? { ...item, stockBySize: requestError.data.currentStockBySize }
+          : item))
+        setInventoryDraft((current) => ({ ...current, [product.id]: requestError.data.currentStockBySize }))
+      }
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
   const saveShipment = async (order) => {
     const draft = shipmentDraft[order.id] || {
       carrier: order.shippingCarrier || '',
@@ -1315,7 +1379,7 @@ function App() {
         body: JSON.stringify(draft),
       })
       setAdminOrders((current) => current.map((item) => item.id === order.id
-        ? { ...item, shippingCarrier: result.shippingCarrier, trackingNumber: result.trackingNumber, trackingUrl: result.trackingUrl }
+        ? { ...item, ...result }
         : item))
       setShipmentDraft((current) => ({ ...current, [order.id]: draft }))
       setCmsNotice(`Shipment details saved for ${order.orderNumber}.`)
@@ -1324,6 +1388,162 @@ function App() {
     } finally {
       setCmsSaving(false)
     }
+  }
+
+  const copyTrackingNumber = async (trackingNumber) => {
+    try {
+      await navigator.clipboard.writeText(trackingNumber)
+      setCmsNotice('Tracking number copied.')
+      setCmsError('')
+    } catch {
+      setCmsError('Unable to access the clipboard in this browser.')
+    }
+  }
+
+  const retryShipment = async (order) => {
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const { shipment } = await requestJSON(`/api/admin/orders/${order.id}/shipment/retry`, {
+        method: 'POST',
+        body: '{}',
+      })
+      setAdminOrders((current) => current.map((item) => item.id === order.id ? { ...item, ...shipment } : item))
+      setCmsNotice(`Shipment details are ready for ${order.orderNumber}.`)
+    } catch (requestError) {
+      setAdminOrders((current) => current.map((item) => item.id === order.id
+        ? { ...item, shippingError: requestError.message }
+        : item))
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
+  const resendShipmentEmail = async (order) => {
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const result = await requestJSON(`/api/admin/orders/${order.id}/shipment/resend-email`, {
+        method: 'POST',
+        body: '{}',
+      })
+      setAdminOrders((current) => current.map((item) => item.id === order.id
+        ? { ...item, shipmentEmailSentAt: result.shipmentEmailSentAt }
+        : item))
+      setCmsNotice(`Shipment email sent for ${order.orderNumber}.`)
+    } catch (requestError) {
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
+  const cancelUnpaidOrder = async (order) => {
+    if (!window.confirm(`Cancel unpaid order ${order.orderNumber}? Its reserved stock will be restored once.`)) return
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      await requestJSON(`/api/admin/orders/${order.id}/cancel`, {
+        method: 'POST',
+        body: '{}',
+      })
+      await refreshCms()
+      setAdminOrders((current) => current.map((item) => item.id === order.id
+        ? { ...item, paymentStatus: 'cancelled', fulfillmentStatus: 'cancelled' }
+        : item))
+      setCmsNotice(`Order ${order.orderNumber} was cancelled and its reservation released.`)
+    } catch (requestError) {
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
+  const markShipmentManually = async (order) => {
+    const draft = shipmentDraft[order.id] || {
+      carrier: order.shippingCarrier || '',
+      trackingNumber: order.trackingNumber || '',
+      trackingUrl: order.trackingUrl || '',
+    }
+    let parsedTrackingUrl
+    try {
+      parsedTrackingUrl = new URL(draft.trackingUrl)
+    } catch {
+      parsedTrackingUrl = null
+    }
+    if (!draft.carrier.trim() || draft.carrier.trim().length > 80
+      || !draft.trackingNumber.trim() || draft.trackingNumber.trim().length > 120
+      || parsedTrackingUrl?.protocol !== 'https:' || parsedTrackingUrl.username || parsedTrackingUrl.password) {
+      setCmsError('Enter a carrier (max 80 characters), tracking number (max 120 characters), and valid HTTPS tracking URL.')
+      return
+    }
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const shipment = await requestJSON(`/api/admin/orders/${order.id}/shipment`, {
+        method: 'PATCH',
+        body: JSON.stringify(draft),
+      })
+      let nextStatus = order.fulfillmentStatus
+      if (nextStatus === 'processing') {
+        await requestJSON(`/api/admin/orders/${order.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ fulfillmentStatus: 'packed' }),
+        })
+        nextStatus = 'packed'
+      }
+      if (nextStatus === 'packed') {
+        await requestJSON(`/api/admin/orders/${order.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ fulfillmentStatus: 'shipped' }),
+        })
+        nextStatus = 'shipped'
+      }
+      setAdminOrders((current) => current.map((item) => item.id === order.id
+        ? { ...item, ...shipment, fulfillmentStatus: nextStatus }
+        : item))
+      setShipmentDraft((current) => ({ ...current, [order.id]: draft }))
+      setCmsNotice(`Manual shipment saved for ${order.orderNumber}.`)
+    } catch (requestError) {
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
+  const downloadReadyToShipCsv = () => {
+    const orders = adminOrders.filter((order) => getAdminOrderCategory(order) === 'to_ship')
+    const quoteCsv = (value) => `"${String(value ?? '').replaceAll('"', '""')}"`
+    const rows = [
+      ['Order number', 'Recipient', 'Phone', 'Full address', 'Weight (g)', 'Service'],
+      ...orders.map((order) => [
+        order.orderNumber,
+        order.shippingAddress.name,
+        order.shippingAddress.phone,
+        [
+          order.shippingAddress.address,
+          order.shippingAddress.district,
+          order.shippingAddress.city,
+          order.shippingAddress.province,
+          order.shippingAddress.postalCode,
+          order.shippingAddress.country,
+        ].filter(Boolean).join(', '),
+        order.items.reduce((weight, item) => weight + (item.weightGrams || 0) * item.quantity, 0),
+        [order.shippingCarrier, order.shippingService || order.shippingMethod].filter(Boolean).join(' · '),
+      ]),
+    ]
+    const csv = rows.map((row) => row.map(quoteCsv).join(',')).join('\r\n')
+    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'aureve-orders-to-ship.csv'
+    link.click()
+    URL.revokeObjectURL(url)
   }
 
   const expireReservations = async () => {
@@ -1341,7 +1561,10 @@ function App() {
     }
   }
 
-  const setProductValue = (field, value) => setProductDraft((draft) => ({ ...draft, [field]: value }))
+  const setProductValue = (field, value) => {
+    setProductDraft((draft) => ({ ...draft, [field]: value }))
+    setProductPackageErrors((errors) => ({ ...errors, [field]: '' }))
+  }
   const setArticleValue = (field, value) => setArticleDraft((draft) => ({ ...draft, [field]: value }))
 
   const uploadCmsImages = async (files) => {
@@ -1531,6 +1754,13 @@ function App() {
                     delivered: 'Delivered',
                     cancelled: 'Cancelled',
                   }[order.fulfillmentStatus] || order.fulfillmentStatus
+                  const shippingStatusLabel = {
+                    picked_up: 'Picked up by courier',
+                    in_transit: 'In transit',
+                    delivered: 'Delivered',
+                    returned: 'Returned',
+                    cancelled: 'Cancelled',
+                  }[order.shippingStatus]
                   return (
                     <article key={order.id} className="py-7">
                       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -1543,6 +1773,22 @@ function App() {
                       <div className="mt-5 grid gap-4 border-y border-[#D8D8D4] py-4 text-sm sm:grid-cols-2">
                         <div><p className="nav-label text-[#8A8A86]">Payment</p><p className="mt-1">{paymentLabel}</p></div>
                         <div><p className="nav-label text-[#8A8A86]">Delivery status</p><p className="mt-1">{fulfillmentLabel} · {order.shippingCarrier || (order.shippingMethod === 'express' ? 'Express' : 'Standard')}{order.shippingService ? ` · ${order.shippingService}` : ''}</p></div>
+                        {shippingStatusLabel && (
+                          <div>
+                            <p className="nav-label text-[#8A8A86]">Carrier tracking</p>
+                            <p className="mt-1">{shippingStatusLabel}</p>
+                            {order.shippingStatusUpdatedAt && (
+                              <p className="mt-1 text-xs text-[#8A8A86]">
+                                Updated {new Date(order.shippingStatusUpdatedAt).toLocaleString('id-ID')}
+                              </p>
+                            )}
+                            {order.trackingUrl && (
+                              <a className="mt-2 inline-block text-xs underline underline-offset-4" href={order.trackingUrl} target="_blank" rel="noreferrer">
+                                Track shipment
+                              </a>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="divide-y divide-[#E9E9E6]">
                         {order.items.map((item, index) => (
@@ -1917,15 +2163,30 @@ function App() {
                         <span className="sr-only">Search CMS products</span>
                         <input type="search" value={adminProductQuery} onChange={(event) => setAdminProductQuery(event.target.value)} placeholder="Search products" className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-sm outline-none focus:border-black" />
                       </label>
+                      <button
+                        type="button"
+                        aria-pressed={lowStockOnly}
+                        className={`mb-4 border px-3 py-2 text-[10px] uppercase tracking-[0.15em] ${lowStockOnly ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white'}`}
+                        onClick={() => setLowStockOnly((current) => !current)}
+                      >
+                        Stok menipis atau habis
+                      </button>
                       <div className="divide-y divide-[#D8D8D4]">
                         {adminProducts.filter((product) => [product.name, product.category, product.audience]
-                          .join(' ').toLowerCase().includes(adminProductQuery.toLowerCase())).map((product) => (
+                          .join(' ').toLowerCase().includes(adminProductQuery.toLowerCase()))
+                          .filter((product) => !lowStockOnly || product.sizes.some((size) => (product.stockBySize?.[size] ?? 0) <= 2))
+                          .map((product) => (
                           <div key={product.id} className="flex flex-wrap items-center gap-4 py-4">
                             <img src={product.gallery[0]} alt={product.name} className="h-20 w-16 border border-[#D8D8D4] object-cover" />
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium">{product.name}</p>
                               <p className="mt-1 text-xs text-[#8A8A86]">{product.category} · {product.audience} · {formatPrice(product.price)}</p>
                               <p className="mt-1 text-[10px] uppercase tracking-[0.18em]">{product.isActive ? 'Live' : 'Hidden'}</p>
+                              {(!product.weightGrams || !product.lengthCm || !product.widthCm || !product.heightCm) && (
+                                <span className="mt-2 inline-flex border border-[#B3261E]/30 bg-[#B3261E]/5 px-2 py-1 text-[10px] uppercase tracking-[0.12em] text-[#B3261E]">
+                                  Lengkapi data paket
+                                </span>
+                              )}
                             </div>
                             <div className="flex gap-2">
                               <button type="button" className="border border-[#D8D8D4] bg-white px-3 py-2 text-[10px] uppercase tracking-[0.15em]" onClick={() => { editProduct(product); productFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>Edit</button>
@@ -1940,9 +2201,18 @@ function App() {
                               <div className="flex flex-wrap items-end gap-3">
                                 {product.sizes.map((size) => {
                                   const stock = inventoryDraft[product.id]?.[size] ?? product.stockBySize?.[size] ?? 0
+                                  const stockNumber = Number(product.stockBySize?.[size] ?? 0)
+                                  const hasUnsavedInventory = product.sizes.some((variant) => (
+                                    Number(inventoryDraft[product.id]?.[variant] ?? product.stockBySize?.[variant] ?? 0)
+                                    !== Number(product.stockBySize?.[variant] ?? 0)
+                                  ))
+                                  const stockLabel = stockNumber === 0 ? 'Habis' : stockNumber <= 2 ? 'Menipis' : 'Normal'
+                                  const stockColor = stockNumber === 0
+                                    ? 'text-[#B3261E]'
+                                    : stockNumber <= 2 ? 'text-[#9A6700]' : 'text-[#287044]'
                                   return (
                                     <label key={size} className="block">
-                                      <span className="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#686864]">{size}</span>
+                                      <span className="mb-1 block text-[10px] uppercase tracking-[0.14em] text-[#686864]">{size} · <span className={stockColor}>{stockLabel}</span></span>
                                       <input
                                         type="number"
                                         min="0"
@@ -1958,6 +2228,10 @@ function App() {
                                         }))}
                                         className="h-10 w-20 border border-[#D8D8D4] bg-white px-2 text-sm outline-none focus:border-black"
                                       />
+                                      <span className="mt-1 flex gap-1">
+                                        <button type="button" aria-label={`Decrease ${size} stock for ${product.name}`} disabled={cmsSaving || hasUnsavedInventory || stockNumber <= 0} className="h-7 w-9 border border-[#D8D8D4] disabled:opacity-40" onClick={() => adjustInventory(product, size, -1)}>-1</button>
+                                        <button type="button" aria-label={`Increase ${size} stock for ${product.name}`} disabled={cmsSaving || hasUnsavedInventory || stockNumber >= 100000} className="h-7 w-9 border border-[#D8D8D4] disabled:opacity-40" onClick={() => adjustInventory(product, size, 1)}>+1</button>
+                                      </span>
                                     </label>
                                   )
                                 })}
@@ -1983,10 +2257,22 @@ function App() {
                         <CmsField label="Category" value={productDraft.category} onChange={(value) => setProductValue('category', value)} required />
                         <CmsField label="Color" value={productDraft.color} onChange={(value) => setProductValue('color', value)} required />
                         <CmsField label="Material" value={productDraft.material} onChange={(value) => setProductValue('material', value)} required />
-                        <CmsField label="Package weight (grams)" type="number" value={productDraft.weightGrams} onChange={(value) => setProductValue('weightGrams', value)} required />
-                        <CmsField label="Package length (cm)" type="number" value={productDraft.lengthCm} onChange={(value) => setProductValue('lengthCm', value)} required />
-                        <CmsField label="Package width (cm)" type="number" value={productDraft.widthCm} onChange={(value) => setProductValue('widthCm', value)} required />
-                        <CmsField label="Package height (cm)" type="number" value={productDraft.heightCm} onChange={(value) => setProductValue('heightCm', value)} required />
+                        <div>
+                          <CmsField label="Package weight (grams)" type="number" value={productDraft.weightGrams} onChange={(value) => setProductValue('weightGrams', value)} required />
+                          {productPackageErrors.weightGrams && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.weightGrams}</p>}
+                        </div>
+                        <div>
+                          <CmsField label="Package length (cm)" type="number" value={productDraft.lengthCm} onChange={(value) => setProductValue('lengthCm', value)} required />
+                          {productPackageErrors.lengthCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.lengthCm}</p>}
+                        </div>
+                        <div>
+                          <CmsField label="Package width (cm)" type="number" value={productDraft.widthCm} onChange={(value) => setProductValue('widthCm', value)} required />
+                          {productPackageErrors.widthCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.widthCm}</p>}
+                        </div>
+                        <div>
+                          <CmsField label="Package height (cm)" type="number" value={productDraft.heightCm} onChange={(value) => setProductValue('heightCm', value)} required />
+                          {productPackageErrors.heightCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.heightCm}</p>}
+                        </div>
                         <label className="block"><span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Audience</span><select value={productDraft.audience} onChange={(event) => setProductValue('audience', event.target.value)} className="w-full border-b border-[#D8D8D4] bg-transparent py-3 text-sm"><option value="women">Women</option><option value="men">Men</option><option value="unisex">Unisex</option></select></label>
                         <CmsField label="Sizes (comma separated)" value={productDraft.sizes} onChange={(value) => setProductValue('sizes', value)} required />
                       </div>
@@ -2054,24 +2340,30 @@ function App() {
                     <div className="mb-4 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-3">
                       <div><p className="nav-label text-[#8A8A86]">Store operations</p><h2 className="font-display text-4xl">Orders</h2></div>
                       <div className="flex gap-2">
+                        <button type="button" disabled={!orderCategoryCounts.to_ship} className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em] disabled:opacity-50" onClick={downloadReadyToShipCsv}>Export to CSV</button>
                         <button type="button" disabled={cmsSaving} className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em] disabled:opacity-50" onClick={expireReservations}>Expire reservations</button>
                         <button type="button" className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em]" onClick={refreshCms}>Refresh orders</button>
                       </div>
                     </div>
+                    <div className="mb-4 flex flex-wrap gap-2">
+                      <button type="button" aria-pressed={adminOrderStatusFilter === 'all'} className={`border px-3 py-2 text-[10px] uppercase tracking-[0.12em] ${adminOrderStatusFilter === 'all' ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setAdminOrderStatusFilter('all')}>
+                        Semua · {adminOrders.length}
+                      </button>
+                      {adminOrderFilters.map(({ id, label }) => (
+                        <button key={id} type="button" aria-pressed={adminOrderStatusFilter === id} className={`border px-3 py-2 text-[10px] uppercase tracking-[0.12em] ${adminOrderStatusFilter === id ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setAdminOrderStatusFilter(id)}>
+                          {label} · {orderCategoryCounts[id]}
+                        </button>
+                      ))}
+                    </div>
                     <label className="mb-4 block">
                       <span className="sr-only">Search CMS orders</span>
-                      <input type="search" value={adminOrderQuery} onChange={(event) => setAdminOrderQuery(event.target.value)} placeholder="Search order, customer, or email" className="w-full max-w-md border border-[#D8D8D4] bg-white px-3 py-3 text-sm outline-none focus:border-black" />
+                      <input type="search" value={adminOrderQuery} onChange={(event) => setAdminOrderQuery(event.target.value)} placeholder="Search order, customer, email, or tracking number" className="w-full max-w-md border border-[#D8D8D4] bg-white px-3 py-3 text-sm outline-none focus:border-black" />
                     </label>
                     {adminOrders.length === 0 ? <p className="py-10 text-sm text-[#8A8A86]">No orders yet.</p> : (
                       <div className="overflow-x-auto">
                         <table className="w-full min-w-[760px] border-collapse text-left text-sm">
                           <thead><tr className="border-b border-[#D8D8D4] text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]"><th className="py-3 pr-4">Order</th><th className="py-3 pr-4">Customer</th><th className="py-3 pr-4">Delivery</th><th className="py-3 pr-4">Total</th><th className="py-3">Status</th></tr></thead>
-                          <tbody>{adminOrders.filter((order) => [
-                            order.orderNumber,
-                            order.customerName,
-                            order.customerEmail,
-                            order.shippingAddress?.city,
-                          ].filter(Boolean).join(' ').toLowerCase().includes(adminOrderQuery.toLowerCase())).map((order) => (
+                          <tbody>{filteredAdminOrders.map((order) => (
                             <Fragment key={order.id}>
                               <tr key={order.id} className="border-b border-[#D8D8D4] align-top">
                                 <td className="py-4 pr-4">
@@ -2085,25 +2377,40 @@ function App() {
                                 <td className="py-4 pr-4"><p>{order.shippingCarrier || order.shippingMethod}{order.shippingService ? ` · ${order.shippingService}` : ''}</p><p className="mt-1 text-xs text-[#8A8A86]">{order.shippingAddress.city}, {order.shippingAddress.country}</p></td>
                                 <td className="py-4 pr-4">{formatPrice(order.total, order.currencyCode || 'IDR')}</td>
                                 <td className="py-4">
+                                  <div className="mb-2 flex flex-wrap gap-1">
+                                    <span className={`border px-2 py-1 text-[9px] uppercase tracking-[0.12em] ${order.paymentStatus === 'paid' ? 'border-[#287044]/30 bg-[#287044]/5 text-[#287044]' : ['failed', 'expired', 'cancelled'].includes(order.paymentStatus) ? 'border-[#B3261E]/30 bg-[#B3261E]/5 text-[#B3261E]' : 'border-[#9A6700]/30 bg-[#9A6700]/5 text-[#9A6700]'}`}>
+                                      {order.paymentStatus}
+                                    </span>
+                                    <span className={`border px-2 py-1 text-[9px] uppercase tracking-[0.12em] ${order.shippingStatus === 'delivered' || order.fulfillmentStatus === 'delivered' ? 'border-[#287044]/30 bg-[#287044]/5 text-[#287044]' : ['picked_up', 'in_transit'].includes(order.shippingStatus) || order.fulfillmentStatus === 'shipped' ? 'border-[#315E8A]/30 bg-[#315E8A]/5 text-[#315E8A]' : 'border-[#D8D8D4] text-[#686864]'}`}>
+                                      {order.shippingStatus || order.fulfillmentStatus}
+                                    </span>
+                                    {order.shippingError && <span className="border border-[#B3261E]/30 bg-[#B3261E]/5 px-2 py-1 text-[9px] uppercase tracking-[0.12em] text-[#B3261E]">Resi gagal</span>}
+                                  </div>
                                   <select
                                     aria-label={`Fulfillment status for ${order.orderNumber}`}
                                     value={order.fulfillmentStatus}
                                     onChange={(event) => {
                                       const nextStatus = event.target.value
-                                      if (nextStatus === 'cancelled' && !window.confirm(`Cancel order ${order.orderNumber}? Reserved stock will be restored.`)) return
                                       updateOrderStatus(order.id, nextStatus)
                                     }}
                                     className="border border-[#D8D8D4] bg-white px-2 py-2 text-xs"
                                   >
                                     <option value={order.fulfillmentStatus}>{order.fulfillmentStatus}</option>
                                     {({
-                                      processing: ['packed', 'cancelled'],
-                                      packed: ['shipped', 'cancelled'],
+                                      processing: ['packed'],
+                                      packed: ['shipped'],
                                       shipped: ['delivered'],
                                       delivered: [],
                                       cancelled: [],
                                     })[order.fulfillmentStatus]?.map((status) => <option key={status} value={status}>{status}</option>)}
                                   </select>
+                                  {order.paymentStatus === 'paid' && !order.trackingNumber && (
+                                    <button type="button" disabled={cmsSaving} className="mt-2 block border border-black bg-black px-3 py-2 text-[9px] uppercase tracking-[0.12em] text-white disabled:opacity-50" onClick={() => retryShipment(order)}>Buat resi</button>
+                                  )}
+                                  {['pending', 'sandbox_pending'].includes(order.paymentStatus) && order.fulfillmentStatus === 'processing' && (
+                                    <button type="button" disabled={cmsSaving} className="mt-2 block border border-[#B3261E]/30 px-3 py-2 text-[9px] uppercase tracking-[0.12em] text-[#B3261E] disabled:opacity-50" onClick={() => cancelUnpaidOrder(order)}>Batalkan</button>
+                                  )}
+                                  {order.paymentStatus === 'paid' && <p className="mt-2 max-w-48 text-[10px] text-[#686864]">Pengembalian dana diproses manual di Midtrans.</p>}
                                 </td>
                               </tr>
                               {expandedOrderId === order.id && (
@@ -2115,7 +2422,7 @@ function App() {
                                         <p className="text-sm font-medium">{order.shippingAddress.name}</p>
                                         <p className="mt-1 text-sm">{order.shippingAddress.email}</p>
                                         <p className="mt-1 text-sm">{order.shippingAddress.phone}</p>
-                                        <p className="mt-3 text-sm leading-relaxed text-[#686864]">{order.shippingAddress.address}<br />{order.shippingAddress.city}, {order.shippingAddress.postalCode}<br />{order.shippingAddress.country}</p>
+                                        <p className="mt-3 text-sm leading-relaxed text-[#686864]">{order.shippingAddress.address}<br />{order.shippingAddress.district}, {order.shippingAddress.city}, {order.shippingAddress.province} {order.shippingAddress.postalCode}<br />{order.shippingAddress.country}</p>
                                         <p className="mt-3 text-xs text-[#686864]">Placed {new Date(order.createdAt).toLocaleString('id-ID')}</p>
                                       </section>
                                       <section aria-label="Order items">
@@ -2142,6 +2449,23 @@ function App() {
                                       <section aria-label="Shipment tracking">
                                         <p className="nav-label mb-3 text-[#686864]">Shipment tracking</p>
                                         <div className="space-y-3">
+                                          {order.trackingNumber && (
+                                            <div className="space-y-2 border border-[#D8D8D4] bg-white p-3 text-sm">
+                                              <p className="text-xs text-[#686864]">{order.shippingCarrier || 'Courier'} · {order.shippingService || order.shippingMethod}</p>
+                                              <div className="flex items-center justify-between gap-2">
+                                                <span className="font-medium">{order.trackingNumber}</span>
+                                                <button type="button" className="text-xs underline underline-offset-4" onClick={() => copyTrackingNumber(order.trackingNumber)}>Salin</button>
+                                              </div>
+                                              {order.trackingUrl && <a className="text-xs underline underline-offset-4" href={order.trackingUrl} target="_blank" rel="noreferrer">Buka link tracking</a>}
+                                              {order.shippingStatus && (
+                                                <p className="text-xs text-[#686864]">
+                                                  {order.shippingStatus.replaceAll('_', ' ')}
+                                                  {order.shippingStatusUpdatedAt ? ` · ${new Date(order.shippingStatusUpdatedAt).toLocaleString('id-ID')}` : ''}
+                                                </p>
+                                              )}
+                                            </div>
+                                          )}
+                                          {order.shippingError && <p role="alert" className="border border-[#B3261E]/30 bg-white p-3 text-xs text-[#B3261E]">{order.shippingError}</p>}
                                           {(() => {
                                             const draft = shipmentDraft[order.id] || {
                                               carrier: order.shippingCarrier || '',
@@ -2154,6 +2478,12 @@ function App() {
                                                 <CmsField label="Tracking number" value={draft.trackingNumber} onChange={(trackingNumber) => setShipmentDraft((current) => ({ ...current, [order.id]: { ...draft, trackingNumber } }))} />
                                                 <CmsField label="HTTPS tracking URL" type="url" value={draft.trackingUrl} onChange={(trackingUrl) => setShipmentDraft((current) => ({ ...current, [order.id]: { ...draft, trackingUrl } }))} />
                                                 <button type="button" disabled={cmsSaving} className="w-full border border-black bg-black px-3 py-3 text-[10px] uppercase tracking-[0.16em] text-white disabled:opacity-50" onClick={() => saveShipment(order)}>Save tracking</button>
+                                                {order.paymentStatus === 'paid' && !order.trackingNumber && (
+                                                  <button type="button" disabled={cmsSaving} className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-[10px] uppercase tracking-[0.16em] disabled:opacity-50" onClick={() => markShipmentManually(order)}>Tandai dikirim manual</button>
+                                                )}
+                                                {order.trackingNumber && !order.shipmentEmailSentAt && (
+                                                  <button type="button" disabled={cmsSaving} className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-[10px] uppercase tracking-[0.16em] disabled:opacity-50" onClick={() => resendShipmentEmail(order)}>Kirim ulang email resi</button>
+                                                )}
                                               </>
                                             )
                                           })()}
@@ -2198,11 +2528,18 @@ function App() {
                       <div><p className="nav-label text-[#8A8A86]">Security & operations</p><h2 className="font-display text-4xl">Activity</h2></div>
                       <button type="button" className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.16em]" onClick={refreshCms}>Refresh</button>
                     </div>
-                    {adminAuditLogs.length === 0 ? (
+                    <label className="mb-4 block max-w-sm">
+                      <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Filter event type</span>
+                      <select value={adminAuditFilter} onChange={(event) => setAdminAuditFilter(event.target.value)} className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-sm">
+                        <option value="all">All activity</option>
+                        {auditEventTypes.map((action) => <option key={action} value={action}>{action.replaceAll('_', ' ')}</option>)}
+                      </select>
+                    </label>
+                    {filteredAuditLogs.length === 0 ? (
                       <p className="py-10 text-sm text-[#686864]">No activity recorded yet.</p>
                     ) : (
                       <div className="divide-y divide-[#D8D8D4]">
-                        {adminAuditLogs.map((log) => (
+                        {filteredAuditLogs.map((log) => (
                           <article key={log.id} className="grid gap-3 py-4 md:grid-cols-[180px_180px_1fr]">
                             <time className="text-xs text-[#686864]" dateTime={log.createdAt}>{new Date(log.createdAt).toLocaleString('id-ID')}</time>
                             <div>
@@ -2492,6 +2829,40 @@ function App() {
   const isHeaderSolid = headerSolid || currentView !== 'home'
   const whatsappLink = `https://wa.me/${contactDetails.whatsapp.replace(/\D/g, '')}`
   const phoneLink = `tel:${contactDetails.phone.replace(/[^\d+]/g, '')}`
+  const adminOrderFilters = [
+    { id: 'unpaid', label: 'Belum dibayar' },
+    { id: 'to_ship', label: 'Perlu dikirim' },
+    { id: 'in_transit', label: 'Dalam pengiriman' },
+    { id: 'delivered', label: 'Terkirim' },
+    { id: 'cancelled', label: 'Dibatalkan' },
+  ]
+  const orderCategoryCounts = Object.fromEntries(adminOrderFilters.map(({ id }) => [
+    id,
+    adminOrders.filter((order) => getAdminOrderCategory(order) === id).length,
+  ]))
+  const filteredAdminOrders = adminOrders.filter((order) => (
+    (adminOrderStatusFilter === 'all' || getAdminOrderCategory(order) === adminOrderStatusFilter)
+    && [
+      order.orderNumber,
+      order.customerName,
+      order.customerEmail,
+      order.trackingNumber,
+    ].filter(Boolean).join(' ').toLowerCase().includes(adminOrderQuery.toLowerCase())
+  ))
+  const auditEventTypes = [
+    'shipment_created',
+    'shipment_creation_failed',
+    'shipment_email_sent',
+    'shipment_email_failed',
+    'delivery_email_sent',
+    'delivery_email_failed',
+    'shipping_status_changed',
+    'shipping_tracking_failed',
+    'shipment_tracking_updated',
+  ]
+  const filteredAuditLogs = adminAuditFilter === 'all'
+    ? adminAuditLogs
+    : adminAuditLogs.filter((log) => log.action === adminAuditFilter)
 
   return (
     <div className="min-h-screen bg-[#F7F7F5] text-black">

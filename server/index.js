@@ -21,7 +21,9 @@ import {
   getFallbackShippingRates,
   getMissingShippingConfigVariables,
   getShippingRates,
+  refreshPendingShipmentStatuses,
 } from './shipping.js'
+import { createDeliveredEmailSender } from './shippingNotifications.js'
 
 const envFilePath = fileURLToPath(new URL('../.env', import.meta.url))
 if (process.env.NODE_ENV !== 'test' && typeof process.loadEnvFile === 'function' && existsSync(envFilePath)) {
@@ -45,6 +47,10 @@ const midtransServerKey = process.env.MIDTRANS_SERVER_KEY?.trim() || ''
 const midtransSignatureSecretKey = process.env.MIDTRANS_SIGNATURE_SECRET_KEY?.trim() || ''
 const midtransIsProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true'
 const shippingProvider = process.env.SHIPPING_PROVIDER?.trim().toLowerCase() || 'none'
+const configuredTrackingInterval = Number(process.env.SHIPPING_TRACKING_INTERVAL_MINUTES || 30)
+const shippingTrackingIntervalMinutes = Number.isFinite(configuredTrackingInterval)
+  ? Math.max(5, Math.floor(configuredTrackingInterval))
+  : 30
 const shippingConfig = {
   apiKey: process.env.SHIPPING_API_KEY?.trim() || '',
   baseUrl: process.env.SHIPPING_BASE_URL?.trim() || '',
@@ -182,6 +188,12 @@ database.exec(`
     shipping_booking_started_at INTEGER,
     tracking_number TEXT,
     tracking_url TEXT,
+    tracking_id TEXT,
+    shipping_status TEXT,
+    shipping_status_updated_at TEXT,
+    shipping_last_checked_at TEXT,
+    delivered_email_sent_at TEXT,
+    shipping_error TEXT,
     payment_method TEXT NOT NULL,
     payment_status TEXT NOT NULL,
     midtrans_order_id TEXT,
@@ -378,6 +390,12 @@ if (orderUserColumn?.notnull) {
           shipping_booking_started_at INTEGER,
           tracking_number TEXT,
           tracking_url TEXT,
+          tracking_id TEXT,
+          shipping_status TEXT,
+          shipping_status_updated_at TEXT,
+          shipping_last_checked_at TEXT,
+          delivered_email_sent_at TEXT,
+          shipping_error TEXT,
           payment_method TEXT NOT NULL,
           payment_status TEXT NOT NULL,
           midtrans_order_id TEXT,
@@ -409,6 +427,19 @@ if (orderUserColumn?.notnull) {
     })()
   } finally {
     database.pragma('foreign_keys = ON')
+  }
+}
+for (const [column, definition] of [
+  ['shipment_email_sent_at', 'TEXT'],
+  ['tracking_id', 'TEXT'],
+  ['shipping_status', 'TEXT'],
+  ['shipping_status_updated_at', 'TEXT'],
+  ['shipping_last_checked_at', 'TEXT'],
+  ['delivered_email_sent_at', 'TEXT'],
+  ['shipping_error', 'TEXT'],
+]) {
+  if (!database.pragma('table_info(orders)').some((existing) => existing.name === column)) {
+    database.exec(`ALTER TABLE orders ADD COLUMN ${column} ${definition}`)
   }
 }
 database.exec(`
@@ -647,12 +678,18 @@ function requireAdmin(request, response, next) {
   next()
 }
 
-async function sendAuthEmail({ to, subject, text, url }) {
-  if (!mailTransport) {
-    console.info(`[development email] To: ${to}\nSubject: ${subject}\n${url}`)
-    return
+async function sendEmail({ to, subject, text }) {
+  try {
+    if (!mailTransport) {
+      console.info(`[development email] ${subject}`)
+      return true
+    }
+    await mailTransport.sendMail({ from: mailFrom, to, subject, text })
+    return true
+  } catch {
+    console.error('Email delivery failed.')
+    return false
   }
-  await mailTransport.sendMail({ from: mailFrom, to, subject, text })
 }
 
 function createOneTimeToken(tableName, userId, expiresAt) {
@@ -677,6 +714,73 @@ const recordAdminAudit = (request, action, entityType, entityId = null, details 
     INSERT INTO admin_audit_logs (actor_email, action, entity_type, entity_id, details)
     VALUES (?, ?, ?, ?, ?)
   `).run(request.user.email, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(details))
+}
+
+const shipmentEmailInProgress = new Set()
+async function sendShipmentEmail(orderId) {
+  if (shipmentEmailInProgress.has(orderId)) return false
+  shipmentEmailInProgress.add(orderId)
+  try {
+    const order = database.prepare(`
+      SELECT order_number AS orderNumber, customer_email AS customerEmail,
+        shipping_address AS shippingAddress, shipping_carrier AS shippingCarrier,
+        tracking_number AS trackingNumber, tracking_url AS trackingUrl,
+        shipment_email_sent_at AS shipmentEmailSentAt
+      FROM orders WHERE id = ?
+    `).get(orderId)
+    if (!order || order.shipmentEmailSentAt || !order.trackingNumber || !isSecureTrackingUrl(order.trackingUrl)) return false
+
+    const address = JSON.parse(order.shippingAddress)
+    const recipient = order.customerEmail || address.email
+    if (typeof recipient !== 'string' || !recipient.trim()) {
+      recordSystemAudit('system', 'shipment_email_failed', 'order', orderId, { reason: 'recipient_missing' })
+      return false
+    }
+    const sent = await sendEmail({
+      to: recipient,
+      subject: `Pesanan AUREVÉ ${order.orderNumber} sudah dikirim`,
+      text: [
+        `Nomor order: ${order.orderNumber}`,
+        `Kurir: ${order.shippingCarrier || 'Kurir'}`,
+        `Nomor resi: ${order.trackingNumber}`,
+        `Lacak pesanan: ${order.trackingUrl}`,
+      ].join('\n'),
+    })
+    if (!sent) {
+      recordSystemAudit('system', 'shipment_email_failed', 'order', orderId, { reason: 'delivery_failed' })
+      return false
+    }
+    const updated = database.prepare(`
+      UPDATE orders SET shipment_email_sent_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND shipment_email_sent_at IS NULL
+    `).run(orderId)
+    if (updated.changes) {
+      recordSystemAudit('system', 'shipment_email_sent', 'order', orderId, { type: 'shipment' })
+    }
+    return updated.changes === 1
+  } finally {
+    shipmentEmailInProgress.delete(orderId)
+  }
+}
+
+const sendDeliveredEmail = createDeliveredEmailSender({
+  database,
+  sendEmail,
+  recordAudit: recordSystemAudit,
+})
+
+function restoreReservedOrderStock(orderId) {
+  const items = database.prepare(
+    'SELECT product_id AS productId, size, quantity FROM order_items WHERE order_id = ?'
+  ).all(orderId)
+  const restoreStock = database.prepare(`
+    UPDATE product_inventory SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP
+    WHERE product_id = ? AND size = ?
+  `)
+  for (const item of items) {
+    restoreStock.run(item.quantity, item.productId, item.size)
+  }
+  return items.length
 }
 
 function expirePendingOrderReservations({ actorEmail = 'system' } = {}) {
@@ -707,24 +811,15 @@ function expirePendingOrderReservations({ actorEmail = 'system' } = {}) {
       AND reservation_expires_at IS NOT NULL
       AND reservation_expires_at <= ?
   `)
-  const restoreStock = database.prepare(`
-    UPDATE product_inventory SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP
-    WHERE product_id = ? AND size = ?
-  `)
-  const getItems = database.prepare('SELECT product_id AS productId, size, quantity FROM order_items WHERE order_id = ?')
-
   let cancelledCount = 0
   database.transaction(() => {
     for (const { id: orderId } of expiredOrders) {
       if (!expireReservation.run(orderId, now).changes) continue
-      const items = getItems.all(orderId)
-      for (const item of items) {
-        restoreStock.run(item.quantity, item.productId, item.size)
-      }
+      const restoredItems = restoreReservedOrderStock(orderId)
       cancelledCount += 1
       recordSystemAudit(actorEmail, 'expired', 'order', orderId, {
         reason: 'reservation_expired',
-        restoredItems: items.length,
+        restoredItems,
       })
     }
   })()
@@ -831,9 +926,17 @@ function validateProduct(input) {
   if (!sizes.length || sizes.length > 12 || sizes.some((size) => typeof size !== 'string' || !size.trim() || size.length > 24)) return { error: 'Add between 1 and 12 valid sizes.' }
   if (!validImages) return { error: 'Add between 1 and 5 valid image files or http(s) image URLs.' }
   if (description.length > 2000) return { error: 'Product description must be 2000 characters or less.' }
-  if (!Number.isSafeInteger(weightGrams) || weightGrams < 1 || weightGrams > 1000000) return { error: 'Enter a product weight between 1 and 1,000,000 grams.' }
-  if ([lengthCm, widthCm, heightCm].some((dimension) => !Number.isSafeInteger(dimension) || dimension < 1 || dimension > 500)) {
-    return { error: 'Enter product dimensions between 1 and 500 centimeters.' }
+  if (!Number.isSafeInteger(weightGrams) || weightGrams < 1 || weightGrams > 1000000) {
+    return { error: 'Package weight (grams) is required and must be between 1 and 1,000,000.' }
+  }
+  for (const [, value, label] of [
+    ['lengthCm', lengthCm, 'Package length (cm)'],
+    ['widthCm', widthCm, 'Package width (cm)'],
+    ['heightCm', heightCm, 'Package height (cm)'],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > 500) {
+      return { error: `${label} is required and must be between 1 and 500.` }
+    }
   }
   return { value: { name, price, category, color, material, audience, sizes, gallery, description, weightGrams, lengthCm, widthCm, heightCm } }
 }
@@ -960,6 +1063,11 @@ function isSecureTrackingUrl(value) {
   } catch {
     return false
   }
+}
+
+function getSafeShipmentError(error) {
+  if ([400, 502, 503].includes(error?.status) && typeof error.message === 'string') return error.message
+  return 'Penyedia pengiriman gagal membuat pesanan.'
 }
 
 async function createMidtransSnapTransaction(transaction) {
@@ -1114,6 +1222,7 @@ app.post('/api/payments/webhook', asyncRoute(async (request, response) => {
     }
   })()
   if (shouldCreateShipment) {
+    let shipmentSaved = false
     try {
       const shipmentOrder = database.prepare(`
         SELECT order_number AS orderNumber, shipping_address AS shippingAddress,
@@ -1134,24 +1243,32 @@ app.post('/api/payments/webhook', asyncRoute(async (request, response) => {
         address: JSON.parse(shipmentOrder.shippingAddress),
         items,
       }, { config: shippingConfig })
-      database.prepare(`
+      const savedShipment = database.prepare(`
         UPDATE orders
-        SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?, shipping_booking_started_at = NULL
+        SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?, tracking_id = ?,
+          shipping_booking_started_at = NULL, shipping_error = NULL
         WHERE id = ? AND payment_status = 'paid' AND tracking_number IS NULL
-      `).run(shipment.carrier, shipment.trackingNumber, shipment.trackingUrl, order.id)
-      recordSystemAudit('system', 'shipment_created', 'order', order.id, {
-        provider: 'biteship',
-        carrier: shipment.carrier,
-        trackingNumber: shipment.trackingNumber,
-      })
+      `).run(shipment.carrier, shipment.trackingNumber, shipment.trackingUrl, shipment.trackingId, order.id)
+      if (savedShipment.changes) {
+        shipmentSaved = true
+        recordSystemAudit('system', 'shipment_created', 'order', order.id, {
+          provider: 'biteship',
+          carrier: shipment.carrier,
+          trackingNumber: shipment.trackingNumber,
+        })
+      }
     } catch (error) {
-      database.prepare('UPDATE orders SET shipping_booking_started_at = NULL WHERE id = ? AND tracking_number IS NULL')
-        .run(order.id)
+      const safeError = getSafeShipmentError(error)
+      database.prepare(`
+        UPDATE orders SET shipping_booking_started_at = NULL, shipping_error = ?
+        WHERE id = ? AND tracking_number IS NULL
+      `).run(safeError, order.id)
       recordSystemAudit('system', 'shipment_creation_failed', 'order', order.id, {
         provider: 'biteship',
-        error: error.message,
+        error: safeError,
       })
     }
+    if (shipmentSaved) await sendShipmentEmail(order.id)
   }
   response.status(200).json({ success: true })
 }))
@@ -1247,16 +1364,14 @@ app.post('/api/auth/register', registrationLimiter, async (request, response, ne
       .run(name, email, passwordHash)
     const token = createOneTimeToken('email_verification_tokens', result.lastInsertRowid, Date.now() + verificationDuration)
     const url = `${appBaseUrl || 'http://localhost:5173'}/?verifyEmail=${token}`
-    try {
-      await sendAuthEmail({
-        to: email,
-        subject: 'Verify your AUREVÉ account',
-        text: `Verify your email address within 24 hours: ${url}`,
-        url,
-      })
-    } catch (mailError) {
+    const emailSent = await sendEmail({
+      to: email,
+      subject: 'Verify your AUREVÉ account',
+      text: `Verify your email address within 24 hours: ${url}`,
+    })
+    if (!emailSent) {
       database.prepare('DELETE FROM users WHERE id = ?').run(result.lastInsertRowid)
-      throw mailError
+      return response.status(502).json({ error: 'Unable to send verification email. Please try again.' })
     }
     response.status(201).json({ message: 'Account created. Check your email to verify your account before signing in.' })
   } catch (error) {
@@ -1291,13 +1406,10 @@ app.post('/api/auth/resend-verification', emailActionLimiter, (request, response
   if (user) {
     const token = createOneTimeToken('email_verification_tokens', user.id, Date.now() + verificationDuration)
     const url = `${appBaseUrl || 'http://localhost:5173'}/?verifyEmail=${token}`
-    sendAuthEmail({
+    void sendEmail({
       to: user.email,
       subject: 'Verify your AUREVÉ account',
       text: `Verify your email address within 24 hours: ${url}`,
-      url,
-    }).catch((error) => {
-      console.error('Verification email delivery failed:', error)
     })
   }
   response.json({ message: 'If the account needs verification, an email has been sent.' })
@@ -1331,13 +1443,10 @@ app.post('/api/auth/forgot-password', emailActionLimiter, (request, response) =>
   if (user) {
     const token = createOneTimeToken('password_reset_tokens', user.id, Date.now() + passwordResetDuration)
     const url = `${appBaseUrl || 'http://localhost:5173'}/?resetPassword=${token}`
-    sendAuthEmail({
+    void sendEmail({
       to: user.email,
       subject: 'Reset your AUREVÉ password',
       text: `Reset your password within one hour: ${url}`,
-      url,
-    }).catch((error) => {
-      console.error('Password reset email delivery failed:', error)
     })
   }
   response.json({ message: 'If an account exists for that email, password reset instructions have been sent.' })
@@ -1768,6 +1877,8 @@ app.get('/api/orders', requireUser, (request, response) => {
       payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
       shipping_carrier AS shippingCarrier, shipping_service AS shippingService,
       tracking_number AS trackingNumber, tracking_url AS trackingUrl,
+      shipping_status AS shippingStatus, shipping_status_updated_at AS shippingStatusUpdatedAt,
+      shipping_last_checked_at AS shippingLastCheckedAt,
       created_at AS createdAt
     FROM orders WHERE user_id = ? ORDER BY created_at DESC
   `).all(request.user.id)
@@ -1970,8 +2081,11 @@ app.delete('/api/admin/articles/:id', requireAdmin, (request, response) => {
 
 app.get('/api/admin/orders', requireAdmin, (_request, response) => {
   const getOrderItems = database.prepare(`
-    SELECT product_id AS productId, product_name AS name, unit_price AS unitPrice, size, quantity
-    FROM order_items WHERE order_id = ? ORDER BY id
+    SELECT order_items.product_id AS productId, order_items.product_name AS name,
+      order_items.unit_price AS unitPrice, order_items.size, order_items.quantity,
+      COALESCE(products.weight_grams, 0) AS weightGrams
+    FROM order_items LEFT JOIN products ON products.id = order_items.product_id
+    WHERE order_items.order_id = ? ORDER BY order_items.id
   `)
   const orders = database.prepare(`
     SELECT orders.id, orders.order_number AS orderNumber, orders.subtotal, orders.shipping, orders.total,
@@ -1979,6 +2093,12 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
       orders.shipping_method AS shippingMethod, orders.shipping_address AS shippingAddress,
       orders.shipping_carrier AS shippingCarrier, orders.shipping_service AS shippingService,
       orders.tracking_number AS trackingNumber, orders.tracking_url AS trackingUrl,
+      orders.tracking_id AS trackingId, orders.shipping_status AS shippingStatus,
+      orders.shipping_status_updated_at AS shippingStatusUpdatedAt,
+      orders.shipping_last_checked_at AS shippingLastCheckedAt,
+      orders.delivered_email_sent_at AS deliveredEmailSentAt,
+      orders.shipment_email_sent_at AS shipmentEmailSentAt,
+      orders.shipping_error AS shippingError,
       orders.payment_method AS paymentMethod, orders.payment_status AS paymentStatus, orders.fulfillment_status AS fulfillmentStatus,
       orders.created_at AS createdAt, users.name AS customerName, users.email AS customerEmail,
       (SELECT COUNT(*) FROM order_items WHERE order_items.order_id = orders.id) AS itemCount
@@ -2001,7 +2121,154 @@ app.post('/api/admin/orders/expire-reservations', requireAdmin, (request, respon
   response.json({ cancelledCount })
 })
 
-app.patch('/api/admin/orders/:id/shipment', requireAdmin, (request, response) => {
+app.post('/api/admin/orders/:id/shipment/retry', requireAdmin, asyncRoute(async (request, response) => {
+  const orderId = Number(request.params.id)
+  const existing = database.prepare(`
+    SELECT id, order_number AS orderNumber, payment_status AS paymentStatus,
+      shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber,
+      tracking_url AS trackingUrl, tracking_id AS trackingId,
+      shipment_email_sent_at AS shipmentEmailSentAt,
+      shipping_error AS shippingError
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  if (!existing) return response.status(404).json({ error: 'Order not found.' })
+  if (existing.trackingNumber) {
+    return response.json({ success: true, alreadyExists: true, shipment: existing })
+  }
+  if (existing.paymentStatus !== 'paid') {
+    return response.status(409).json({ error: 'Only paid orders without a tracking number can create a shipment.' })
+  }
+  if (shippingProvider !== 'biteship') {
+    return response.status(503).json({ error: 'Automatic shipment creation is not configured.' })
+  }
+
+  const bookingStartedAt = Date.now()
+  const booking = database.prepare(`
+    UPDATE orders SET shipping_booking_started_at = ?, shipping_error = NULL
+    WHERE id = ? AND payment_status = 'paid' AND tracking_number IS NULL
+      AND (shipping_booking_started_at IS NULL OR shipping_booking_started_at <= ?)
+  `).run(bookingStartedAt, orderId, bookingStartedAt - 10 * 60 * 1000)
+  if (!booking.changes) {
+    return response.status(409).json({ error: 'Shipment creation is already in progress or the order changed.' })
+  }
+
+  try {
+    const shipmentOrder = database.prepare(`
+      SELECT order_number AS orderNumber, shipping_address AS shippingAddress,
+        shipping_rate_id AS shippingRateId
+      FROM orders WHERE id = ?
+    `).get(orderId)
+    const items = database.prepare(`
+      SELECT order_items.product_id AS id, order_items.product_name AS name,
+        order_items.unit_price AS value, order_items.quantity,
+        products.description, products.weight_grams AS weightGrams,
+        products.length_cm AS lengthCm, products.width_cm AS widthCm,
+        products.height_cm AS heightCm
+      FROM order_items JOIN products ON products.id = order_items.product_id
+      WHERE order_items.order_id = ? ORDER BY order_items.id
+    `).all(orderId)
+    const shipment = await createShipment({
+      ...shipmentOrder,
+      address: JSON.parse(shipmentOrder.shippingAddress),
+      items,
+    }, { config: shippingConfig })
+    const saved = database.prepare(`
+      UPDATE orders
+      SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?, tracking_id = ?,
+        shipping_booking_started_at = NULL, shipping_error = NULL
+      WHERE id = ? AND payment_status = 'paid' AND tracking_number IS NULL
+    `).run(shipment.carrier, shipment.trackingNumber, shipment.trackingUrl, shipment.trackingId, orderId)
+    if (!saved.changes) {
+      const currentShipment = database.prepare(`
+        SELECT shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber,
+          tracking_url AS trackingUrl, tracking_id AS trackingId,
+          shipment_email_sent_at AS shipmentEmailSentAt, shipping_error AS shippingError
+        FROM orders WHERE id = ?
+      `).get(orderId)
+      return response.json({ success: true, alreadyExists: true, shipment: currentShipment })
+    }
+    recordAdminAudit(request, 'shipment_created', 'order', orderId, {
+      provider: 'biteship',
+      carrier: shipment.carrier,
+      trackingNumber: shipment.trackingNumber,
+    })
+    await sendShipmentEmail(orderId)
+    const createdShipment = database.prepare(`
+      SELECT shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber,
+        tracking_url AS trackingUrl, tracking_id AS trackingId,
+        shipment_email_sent_at AS shipmentEmailSentAt, shipping_error AS shippingError
+      FROM orders WHERE id = ?
+    `).get(orderId)
+    return response.json({ success: true, alreadyExists: false, shipment: createdShipment })
+  } catch (error) {
+    const safeError = getSafeShipmentError(error)
+    database.prepare(`
+      UPDATE orders SET shipping_booking_started_at = NULL, shipping_error = ?
+      WHERE id = ? AND tracking_number IS NULL
+    `).run(safeError, orderId)
+    recordAdminAudit(request, 'shipment_creation_failed', 'order', orderId, {
+      provider: 'biteship',
+      error: safeError,
+    })
+    const status = [400, 503].includes(error.status) ? error.status : 502
+    return response.status(status).json({ error: safeError })
+  }
+}))
+
+app.post('/api/admin/orders/:id/shipment/resend-email', requireAdmin, asyncRoute(async (request, response) => {
+  const orderId = Number(request.params.id)
+  const order = database.prepare(`
+    SELECT tracking_number AS trackingNumber,
+      shipment_email_sent_at AS shipmentEmailSentAt
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  if (!order) return response.status(404).json({ error: 'Order not found.' })
+  if (!order.trackingNumber) return response.status(409).json({ error: 'Create a shipment before sending its email.' })
+  if (order.shipmentEmailSentAt) {
+    return response.status(409).json({ error: 'The shipment email has already been sent.' })
+  }
+  if (!await sendShipmentEmail(orderId)) {
+    return response.status(502).json({ error: 'Unable to send the shipment email. Try again later.' })
+  }
+  const { shipmentEmailSentAt } = database.prepare(`
+    SELECT shipment_email_sent_at AS shipmentEmailSentAt FROM orders WHERE id = ?
+  `).get(orderId)
+  response.json({ success: true, shipmentEmailSentAt })
+}))
+
+app.post('/api/admin/orders/:id/cancel', requireAdmin, (request, response) => {
+  const orderId = Number(request.params.id)
+  const order = database.prepare(`
+    SELECT payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  if (!order) return response.status(404).json({ error: 'Order not found.' })
+  if (order.paymentStatus === 'paid') {
+    return response.status(409).json({ error: 'Refunds for paid orders must be processed manually in Midtrans.' })
+  }
+  if (!['pending', 'sandbox_pending'].includes(order.paymentStatus) || order.fulfillmentStatus !== 'processing') {
+    return response.status(409).json({ error: 'Only unpaid orders with an active stock reservation can be cancelled.' })
+  }
+
+  const cancelled = database.transaction(() => {
+    const result = database.prepare(`
+      UPDATE orders SET payment_status = 'cancelled', fulfillment_status = 'cancelled'
+      WHERE id = ? AND payment_status IN ('pending', 'sandbox_pending')
+        AND fulfillment_status = 'processing'
+    `).run(orderId)
+    if (!result.changes) return false
+    const restoredItems = restoreReservedOrderStock(orderId)
+    recordAdminAudit(request, 'cancelled', 'order', orderId, {
+      reason: 'admin_cancelled',
+      restoredItems,
+    })
+    return true
+  })()
+  if (!cancelled) return response.status(409).json({ error: 'The order was already processed or cancelled.' })
+  response.json({ success: true, paymentStatus: 'cancelled', fulfillmentStatus: 'cancelled' })
+})
+
+app.patch('/api/admin/orders/:id/shipment', requireAdmin, asyncRoute(async (request, response) => {
   const orderId = Number(request.params.id)
   const existing = database.prepare(`
     SELECT fulfillment_status AS fulfillmentStatus FROM orders WHERE id = ?
@@ -2023,22 +2290,52 @@ app.patch('/api/admin/orders/:id/shipment', requireAdmin, (request, response) =>
 
   database.transaction(() => {
     database.prepare(`
-      UPDATE orders SET shipping_carrier = ?, tracking_number = ?, tracking_url = ? WHERE id = ?
-    `).run(carrier || null, trackingNumber || null, trackingUrl || null, orderId)
+      UPDATE orders SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?,
+        tracking_id = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE tracking_id END,
+        shipping_status = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_status END,
+        shipping_status_updated_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_status_updated_at END,
+        shipping_last_checked_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_last_checked_at END,
+        delivered_email_sent_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE delivered_email_sent_at END,
+        shipment_email_sent_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipment_email_sent_at END,
+        shipping_error = NULL
+      WHERE id = ?
+    `).run(
+      carrier || null,
+      trackingNumber || null,
+      trackingUrl || null,
+      trackingNumber || null,
+      trackingNumber || null,
+      trackingNumber || null,
+      trackingNumber || null,
+      trackingNumber || null,
+      trackingNumber || null,
+      orderId,
+    )
     recordAdminAudit(request, 'shipment_tracking_updated', 'order', orderId, {
       carrier: carrier || null,
       trackingNumber: trackingNumber || null,
     })
   })()
-  response.json({ success: true, shippingCarrier: carrier || null, trackingNumber: trackingNumber || null, trackingUrl: trackingUrl || null })
-})
+  if (!isEmpty) await sendShipmentEmail(orderId)
+  const savedShipment = database.prepare(`
+    SELECT shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber,
+      tracking_url AS trackingUrl, tracking_id AS trackingId,
+      shipping_status AS shippingStatus, shipping_status_updated_at AS shippingStatusUpdatedAt,
+      shipment_email_sent_at AS shipmentEmailSentAt, shipping_error AS shippingError
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  response.json({ success: true, ...savedShipment })
+}))
 
 app.patch('/api/admin/orders/:id', requireAdmin, (request, response) => {
   const { fulfillmentStatus } = request.body
   if (typeof fulfillmentStatus !== 'string') return response.status(400).json({ error: 'Choose a valid fulfillment status.' })
+  if (fulfillmentStatus === 'cancelled') {
+    return response.status(409).json({ error: 'Use the unpaid order cancellation action. Refunds for paid orders must be processed manually in Midtrans.' })
+  }
   const transitions = {
-    processing: ['packed', 'cancelled'],
-    packed: ['shipped', 'cancelled'],
+    processing: ['packed'],
+    packed: ['shipped'],
     shipped: ['delivered'],
     delivered: [],
     cancelled: [],
@@ -2057,14 +2354,6 @@ app.patch('/api/admin/orders/:id', requireAdmin, (request, response) => {
     return response.status(400).json({ error: 'Save shipment tracking details before marking the order as shipped.' })
   }
   database.transaction(() => {
-    if (fulfillmentStatus === 'cancelled') {
-      const items = database.prepare('SELECT product_id AS productId, size, quantity FROM order_items WHERE order_id = ?').all(orderId)
-      const restoreStock = database.prepare(`
-        UPDATE product_inventory SET quantity = quantity + ?, updated_at = CURRENT_TIMESTAMP
-        WHERE product_id = ? AND size = ?
-      `)
-      for (const item of items) restoreStock.run(item.quantity, item.productId, item.size)
-    }
     database.prepare('UPDATE orders SET fulfillment_status = ? WHERE id = ?').run(fulfillmentStatus, orderId)
     recordAdminAudit(request, 'status_changed', 'order', orderId, { from: previous.fulfillmentStatus, to: fulfillmentStatus })
   })()
@@ -2083,6 +2372,41 @@ try {
   reservationExpirySweep.unref()
 } catch (error) {
   console.error('Initial reservation expiry sweep failed:', error)
+}
+
+if (shippingProvider === 'biteship') {
+  let shipmentTrackingSweepInProgress = false
+  const runShipmentTrackingSweep = async () => {
+    if (shipmentTrackingSweepInProgress) return
+    shipmentTrackingSweepInProgress = true
+    try {
+      await refreshPendingShipmentStatuses(database, {
+        config: shippingConfig,
+        intervalMinutes: shippingTrackingIntervalMinutes,
+        limit: 20,
+        onStatusChange: (order, previousStatus, status) => {
+          recordSystemAudit('system', 'shipping_status_changed', 'order', order.id, {
+            from: previousStatus,
+            to: status,
+          })
+        },
+        onDelivered: (order) => sendDeliveredEmail(order.id),
+        onError: (order, error) => {
+          const reason = error.status === 503 ? 'not_configured' : 'provider_error'
+          recordSystemAudit('system', 'shipping_tracking_failed', 'order', order.id, { reason })
+          console.error('Shipment status check failed.', { orderId: order.id, reason })
+        },
+      })
+    } catch {
+      console.error('Shipment tracking sweep failed.')
+    } finally {
+      shipmentTrackingSweepInProgress = false
+    }
+  }
+  const shipmentTrackingSweep = setInterval(() => {
+    void runShipmentTrackingSweep()
+  }, shippingTrackingIntervalMinutes * 60 * 1000)
+  shipmentTrackingSweep.unref()
 }
 
 app.use((error, _request, response, next) => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'
@@ -16,8 +16,12 @@ import Database from 'better-sqlite3'
 import {
   getFallbackShippingRates,
   getMissingShippingConfigVariables,
+  getShipmentStatus,
   getShippingRates,
+  mapBiteshipTrackingStatus,
+  refreshPendingShipmentStatuses,
 } from '../server/shipping.js'
+import { createDeliveredEmailSender } from '../server/shippingNotifications.js'
 import {
   getCheckoutShippingValidationErrors,
   getShippingRateErrorMessage,
@@ -34,6 +38,10 @@ let shippingBaseUrl
 let serverOutput = ''
 let sharedAdminCookie
 let sharedCustomerCookie
+let smtpServer
+let smtpRejectMessages = false
+const smtpMessages = []
+const smtpSockets = new Set()
 const shipmentRequestCounts = new Map()
 const shippingRateBodies = []
 const shipmentBodies = []
@@ -120,6 +128,140 @@ test('shipping configuration and provider failures map to safe frontend messages
   assert.equal(getShippingRateErrorMessage(new TypeError('Network error')), 'Tarif tidak bisa dimuat. Coba lagi.')
 })
 
+test('Biteship tracking responses map to internal delivery statuses', async () => {
+  const statuses = [
+    ['picked', 'picked_up'],
+    ['inTransit', 'in_transit'],
+    ['droppingOff', 'in_transit'],
+    ['delivered', 'delivered'],
+    ['returned', 'returned'],
+    ['cancelled', 'cancelled'],
+    ['not-yet-mapped', 'unknown'],
+  ]
+  for (const [providerStatus, internalStatus] of statuses) {
+    assert.equal(mapBiteshipTrackingStatus(providerStatus), internalStatus)
+  }
+  assert.equal(mapBiteshipTrackingStatus(null), 'unknown')
+
+  let requestUrl = ''
+  let requestMethod = ''
+  const status = await getShipmentStatus('tracking-123', {
+    config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
+    fetchImpl: async (url, options) => {
+      requestUrl = url
+      requestMethod = options.method
+      return new Response(JSON.stringify({ success: true, status: 'inTransit' }))
+    },
+  })
+  assert.equal(requestUrl, 'https://shipping.invalid/v1/trackings/tracking-123')
+  assert.equal(requestMethod, 'GET')
+  assert.equal(status, 'in_transit')
+})
+
+test('shipment tracking checks skip completed orders and isolate provider failures', async () => {
+  const database = new Database(':memory:')
+  database.exec(`
+    CREATE TABLE orders (
+      id INTEGER PRIMARY KEY,
+      order_number TEXT NOT NULL,
+      tracking_id TEXT,
+      tracking_number TEXT,
+      shipping_status TEXT,
+      shipping_status_updated_at TEXT,
+      shipping_last_checked_at TEXT
+    );
+    INSERT INTO orders VALUES
+      (1, 'ERR', 'tracking-error', 'ERR-WAYBILL', NULL, NULL, NULL),
+      (2, 'DELIVERED', 'tracking-delivered', 'DELIVERED-WAYBILL', NULL, NULL, NULL),
+      (3, 'UNKNOWN', 'tracking-unknown', 'UNKNOWN-WAYBILL', 'in_transit', '2025-01-01T00:00:00.000Z', NULL),
+      (4, 'DONE', 'tracking-done', 'DONE-WAYBILL', 'delivered', '2025-01-01T00:00:00.000Z', NULL),
+      (5, 'RETURNED', 'tracking-returned', 'RETURNED-WAYBILL', 'returned', '2025-01-01T00:00:00.000Z', NULL),
+      (6, 'CANCELLED', 'tracking-cancelled', 'CANCELLED-WAYBILL', 'cancelled', '2025-01-01T00:00:00.000Z', NULL),
+      (7, 'NO_TRACKING_ID', NULL, 'NO-ID-WAYBILL', NULL, NULL, NULL);
+  `)
+  const requestedTrackingIds = []
+  const reportedErrors = []
+  const statusChanges = []
+  const deliveredNotifications = []
+  const now = Date.parse('2026-03-01T12:00:00.000Z')
+  const fetchImpl = async (url) => {
+    const trackingId = url.split('/').at(-1)
+    requestedTrackingIds.push(trackingId)
+    if (trackingId === 'tracking-error') return new Response('{}', { status: 503 })
+    const status = trackingId === 'tracking-delivered' ? 'delivered' : 'unmapped-state'
+    return new Response(JSON.stringify({ success: true, status }))
+  }
+  const firstRun = await refreshPendingShipmentStatuses(database, {
+    config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
+    now,
+    intervalMinutes: 30,
+    fetchImpl,
+    onStatusChange: (order, previousStatus, status) => statusChanges.push([order.id, previousStatus, status]),
+    onDelivered: (order) => deliveredNotifications.push(order.id),
+    onError: (order) => reportedErrors.push(order.id),
+  })
+  assert.deepEqual(firstRun, { checked: 3, updated: 1 })
+  assert.deepEqual(requestedTrackingIds, ['tracking-error', 'tracking-delivered', 'tracking-unknown'])
+  assert.deepEqual(reportedErrors, [1])
+  assert.deepEqual(statusChanges, [[2, null, 'delivered']])
+  assert.deepEqual(deliveredNotifications, [2])
+  const trackedOrders = database.prepare(`
+    SELECT id, shipping_status AS status,
+      shipping_status_updated_at AS statusUpdatedAt,
+      shipping_last_checked_at AS lastCheckedAt
+    FROM orders ORDER BY id
+  `).all()
+  assert.equal(trackedOrders[1].status, 'delivered')
+  assert.equal(trackedOrders[1].statusUpdatedAt, new Date(now).toISOString())
+  assert.equal(trackedOrders[2].status, 'in_transit')
+  assert.equal(trackedOrders[2].statusUpdatedAt, '2025-01-01T00:00:00.000Z')
+  assert.equal(trackedOrders[2].lastCheckedAt, new Date(now).toISOString())
+  const secondRun = await refreshPendingShipmentStatuses(database, {
+    config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
+    now: now + 5 * 60 * 1000,
+    intervalMinutes: 30,
+    fetchImpl,
+    onStatusChange: (order, previousStatus, status) => statusChanges.push([order.id, previousStatus, status]),
+    onDelivered: (order) => deliveredNotifications.push(order.id),
+    onError: (order) => reportedErrors.push(order.id),
+  })
+  assert.deepEqual(secondRun, { checked: 0, updated: 0 })
+  assert.deepEqual(deliveredNotifications, [2])
+  assert.deepEqual(statusChanges, [[2, null, 'delivered']])
+  database.close()
+})
+
+test('delivered notification email is sent only once', async () => {
+  const database = new Database(':memory:')
+  database.exec(`
+    CREATE TABLE orders (
+      id INTEGER PRIMARY KEY,
+      order_number TEXT NOT NULL,
+      customer_email TEXT,
+      shipping_status TEXT,
+      delivered_email_sent_at TEXT
+    );
+    INSERT INTO orders VALUES (1, 'AUR-DELIVERED', 'customer@example.test', 'delivered', NULL);
+  `)
+  const emails = []
+  const auditEvents = []
+  const sendDeliveredEmail = createDeliveredEmailSender({
+    database,
+    sendEmail: async (email) => {
+      emails.push(email)
+      return true
+    },
+    recordAudit: (...event) => auditEvents.push(event),
+  })
+  assert.equal(await sendDeliveredEmail(1), true)
+  assert.equal(await sendDeliveredEmail(1), false)
+  assert.equal(emails.length, 1)
+  assert.equal(emails[0].subject, 'Pesanan AUREVÉ AUR-DELIVERED sudah sampai')
+  assert.ok(database.prepare('SELECT delivered_email_sent_at FROM orders WHERE id = 1').get().delivered_email_sent_at)
+  assert.equal(auditEvents.filter(([, action]) => action === 'delivery_email_sent').length, 1)
+  database.close()
+})
+
 async function getAvailablePort() {
   const listener = createServer()
   await new Promise((resolveListen, reject) => {
@@ -144,17 +286,22 @@ async function waitForApi() {
   throw new Error(`API did not start in time:\n${serverOutput}`)
 }
 
-async function waitForOutput(pattern) {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    const match = serverOutput.match(pattern)
-    if (match) return match
+async function waitForEmail(predicate) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const email = smtpMessages.find(predicate)
+    if (email) return email
     await delay(25)
   }
-  throw new Error(`Expected email link was not logged:\n${serverOutput}`)
+  throw new Error('Expected email was not captured by the local SMTP test server.')
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${apiUrl}${path}`, options)
+  let response
+  try {
+    response = await fetch(`${apiUrl}${path}`, { ...options, signal: AbortSignal.timeout(30000) })
+  } catch (error) {
+    throw new Error(`Request ${path} failed: ${error.message}`, { cause: error })
+  }
   return { response, body: await response.json() }
 }
 
@@ -167,6 +314,55 @@ function signMidtransNotification(notification) {
 
 before(async () => {
   testDirectory = await mkdtemp(resolve(tmpdir(), 'aureve-readiness-'))
+  smtpServer = createServer((socket) => {
+    smtpSockets.add(socket)
+    socket.once('close', () => smtpSockets.delete(socket))
+    socket.setEncoding('utf8')
+    let buffer = ''
+    let collectingMessage = false
+    let message = ''
+    socket.write('220 readiness.test ESMTP\r\n')
+    socket.on('data', (chunk) => {
+      buffer += chunk
+      while (buffer.length > 0) {
+        if (collectingMessage) {
+          const end = buffer.indexOf('\r\n.\r\n')
+          if (end < 0) {
+            const retainedLength = Math.min(buffer.length, 4)
+            message += buffer.slice(0, buffer.length - retainedLength)
+            buffer = buffer.slice(buffer.length - retainedLength)
+            return
+          }
+          message += buffer.slice(0, end)
+          buffer = buffer.slice(end + 5)
+          collectingMessage = false
+          smtpMessages.push(message)
+          socket.write('250 Message accepted\r\n')
+          continue
+        }
+        const lineEnd = buffer.indexOf('\r\n')
+        if (lineEnd < 0) return
+        const line = buffer.slice(0, lineEnd)
+        buffer = buffer.slice(lineEnd + 2)
+        if (/^(EHLO|HELO) /i.test(line)) socket.write('250-readiness.test\r\n250 SIZE 1000000\r\n')
+        else if (/^RCPT TO:/i.test(line) && smtpRejectMessages) socket.write('550 Recipient rejected for test\r\n')
+        else if (/^DATA$/i.test(line)) {
+          collectingMessage = true
+          message = ''
+          socket.write('354 End data with <CR><LF>.<CR><LF>\r\n')
+        } else if (/^QUIT$/i.test(line)) {
+          socket.write('221 Bye\r\n')
+          socket.end()
+        } else {
+          socket.write('250 OK\r\n')
+        }
+      }
+    })
+  })
+  await new Promise((resolveListen, reject) => {
+    smtpServer.once('error', reject)
+    smtpServer.listen(0, '127.0.0.1', resolveListen)
+  })
   shippingServer = createHttpServer((request, response) => {
     const chunks = []
     request.on('data', (chunk) => chunks.push(chunk))
@@ -199,7 +395,12 @@ before(async () => {
         }
         response.end(JSON.stringify({
           success: true,
-          courier: { company: 'JNE', waybill_id: `WAYBILL-${referenceId}`, link: 'https://track.biteship.com/' },
+          courier: {
+            company: 'JNE',
+            waybill_id: `WAYBILL-${referenceId}`,
+            tracking_id: `TRACKING-${referenceId}`,
+            link: 'https://track.biteship.com/',
+          },
         }))
         return
       }
@@ -220,6 +421,11 @@ before(async () => {
       ...process.env,
       NODE_ENV: 'test',
       SEED_DEV_ADMIN: 'true',
+      SMTP_HOST: '127.0.0.1',
+      SMTP_PORT: String(smtpServer.address().port),
+      SMTP_USER: '',
+      SMTP_PASSWORD: '',
+      MAIL_FROM: 'AUREVE Readiness <readiness@example.test>',
       MIDTRANS_SERVER_KEY: '',
       MIDTRANS_SIGNATURE_SECRET_KEY: midtransTestSignatureSecret,
       MIDTRANS_IS_PRODUCTION: 'false',
@@ -255,6 +461,10 @@ after(async () => {
     ])
   }
   if (shippingServer) await new Promise((resolveClose) => shippingServer.close(resolveClose))
+  if (smtpServer) {
+    for (const socket of smtpSockets) socket.destroy()
+    await new Promise((resolveClose) => smtpServer.close(resolveClose))
+  }
   if (testDirectory) await rm(testDirectory, { recursive: true, force: true })
 })
 
@@ -275,7 +485,16 @@ test('email verification, password reset, admin audit log, and database backup w
     body: JSON.stringify({ email, password: initialPassword }),
   })
   assert.equal(unverifiedLogin.response.status, 403)
-  const verificationToken = (await waitForOutput(/http:\/\/localhost:5173\/\?verifyEmail=([a-f0-9]{64})/))[1]
+  const verificationEmail = await waitForEmail((message) => message.includes('Verify your email address'))
+  assert.ok(verificationEmail.includes('Verify your email address'))
+  const verificationDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const verificationToken = randomBytes(32).toString('hex')
+  const setVerificationToken = verificationDatabase.prepare(`
+    UPDATE email_verification_tokens SET token_hash = ?
+    WHERE user_id = (SELECT id FROM users WHERE email = ?)
+  `).run(createHash('sha256').update(verificationToken).digest('hex'), email)
+  assert.equal(setVerificationToken.changes, 1)
+  verificationDatabase.close()
   const verification = await request('/api/auth/verify-email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -298,7 +517,15 @@ test('email verification, password reset, admin audit log, and database backup w
     body: JSON.stringify({ email }),
   })
   assert.equal(forgotPassword.response.status, 200)
-  const resetToken = (await waitForOutput(/http:\/\/localhost:5173\/\?resetPassword=([a-f0-9]{64})/))[1]
+  const resetDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const resetToken = randomBytes(32).toString('hex')
+  const setResetToken = resetDatabase.prepare(`
+    UPDATE password_reset_tokens SET token_hash = ?
+    WHERE user_id = (SELECT id FROM users WHERE email = ?)
+  `).run(createHash('sha256').update(resetToken).digest('hex'), email)
+  assert.equal(setResetToken.changes, 1)
+  resetDatabase.close()
+  assert.ok(resetToken)
   const nextPassword = 'second-password-456'
   const resetPassword = await request('/api/auth/reset-password', {
     method: 'POST',
@@ -324,6 +551,27 @@ test('email verification, password reset, admin audit log, and database backup w
   assert.equal(adminLogin.response.status, 200)
   const adminCookie = adminLogin.response.headers.get('set-cookie').split(';')[0]
   sharedAdminCookie = adminCookie
+  const missingPackageWeight = await request('/api/admin/products', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({
+      name: 'Package validation test',
+      price: 1000,
+      category: 'Test',
+      color: 'Black',
+      material: 'Cotton',
+      audience: 'unisex',
+      sizes: ['One Size'],
+      gallery: ['https://images.example.test/package.jpg'],
+      description: '',
+      weightGrams: 0,
+      lengthCm: 10,
+      widthCm: 10,
+      heightCm: 10,
+    }),
+  })
+  assert.equal(missingPackageWeight.response.status, 400)
+  assert.match(missingPackageWeight.body.error, /Package weight/)
   const blockedOrigin = await request('/api/admin/settings/contact', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie, Origin: 'https://attacker.example' },
@@ -485,10 +733,10 @@ test('email verification, password reset, admin audit log, and database backup w
   assert.equal(oversell.response.status, 409)
   const adminOrders = await request('/api/admin/orders', { headers: { Cookie: adminCookie } })
   const createdOrder = adminOrders.body.orders.find((order) => order.orderNumber === checkout.body.order.orderNumber)
-  const cancelOrder = await request(`/api/admin/orders/${createdOrder.id}`, {
-    method: 'PATCH',
+  const cancelOrder = await request(`/api/admin/orders/${createdOrder.id}/cancel`, {
+    method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-    body: JSON.stringify({ fulfillmentStatus: 'cancelled' }),
+    body: '{}',
   })
   assert.equal(cancelOrder.response.status, 200)
   const restoredInventory = await request('/api/admin/products', { headers: { Cookie: adminCookie } })
@@ -572,6 +820,14 @@ test('email verification, password reset, admin audit log, and database backup w
     body: JSON.stringify({ carrier: 'Example courier', trackingNumber: 'TRACK-123', trackingUrl: 'https://tracking.example/track/TRACK-123' }),
   })
   assert.equal(saveTracking.response.status, 200)
+  assert.equal(smtpMessages.filter((message) => message.includes('TRACK-123')).length, 1)
+  const saveTrackingAgain = await request(`/api/admin/orders/${shipmentOrder.id}/shipment`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({ carrier: 'Example courier', trackingNumber: 'TRACK-123', trackingUrl: 'https://tracking.example/track/TRACK-123' }),
+  })
+  assert.equal(saveTrackingAgain.response.status, 200)
+  assert.equal(smtpMessages.filter((message) => message.includes('TRACK-123')).length, 1)
   const markShipped = await request(`/api/admin/orders/${shipmentOrder.id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -588,6 +844,65 @@ test('email verification, password reset, admin audit log, and database backup w
   const trackedOrder = customerOrders.body.orders.find((order) => order.orderNumber === shipmentCheckout.body.order.orderNumber)
   assert.equal(trackedOrder.trackingNumber, 'TRACK-123')
   assert.equal(trackedOrder.trackingUrl, 'https://tracking.example/track/TRACK-123')
+
+  const emailFailureDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const emailFailureOrderId = Number(emailFailureDatabase.prepare(`
+    INSERT INTO orders (
+      order_number, subtotal, shipping, total, shipping_method, shipping_address,
+      payment_method, payment_status, fulfillment_status, customer_email, currency_code
+    ) VALUES (?, 1000000, 0, 1000000, 'standard', ?, 'sandbox', 'pending', 'processing', ?, 'IDR')
+  `).run(
+    `AUR-EMAIL-FAIL-${Date.now()}`,
+    JSON.stringify({
+      name: 'Email Failure',
+      email: 'email-failure@example.com',
+      phone: '+62 812 3456 7890',
+      address: '1 Example Street',
+      district: 'Menteng',
+      city: 'Jakarta',
+      province: 'DKI Jakarta',
+      postalCode: '12345',
+      country: 'Indonesia',
+    }),
+    'email-failure@example.com',
+  ).lastInsertRowid)
+  emailFailureDatabase.close()
+  smtpRejectMessages = true
+  const failedShipmentEmail = await request(`/api/admin/orders/${emailFailureOrderId}/shipment`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({ carrier: 'Example courier', trackingNumber: 'TRACK-EMAIL-FAIL', trackingUrl: 'https://tracking.example/track/TRACK-EMAIL-FAIL' }),
+  })
+  smtpRejectMessages = false
+  assert.equal(failedShipmentEmail.response.status, 200)
+  const failedEmailStateDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const failedEmailState = failedEmailStateDatabase.prepare(`
+    SELECT payment_status AS paymentStatus, tracking_number AS trackingNumber,
+      shipment_email_sent_at AS emailSentAt
+    FROM orders WHERE id = ?
+  `).get(emailFailureOrderId)
+  assert.equal(failedEmailState.paymentStatus, 'pending')
+  assert.equal(failedEmailState.trackingNumber, 'TRACK-EMAIL-FAIL')
+  assert.equal(failedEmailState.emailSentAt, null)
+  const failedEmailAudit = failedEmailStateDatabase.prepare(`
+    SELECT details FROM admin_audit_logs
+    WHERE action = 'shipment_email_failed' AND entity_id = ?
+  `).get(String(emailFailureOrderId))
+  assert.ok(failedEmailAudit)
+  assert.equal(failedEmailAudit.details.includes('email-failure@example.com'), false)
+  failedEmailStateDatabase.close()
+  const resentEmail = await request(`/api/admin/orders/${emailFailureOrderId}/shipment/resend-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: '{}',
+  })
+  assert.equal(resentEmail.response.status, 200)
+  const duplicateResendEmail = await request(`/api/admin/orders/${emailFailureOrderId}/shipment/resend-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: '{}',
+  })
+  assert.equal(duplicateResendEmail.response.status, 409)
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const failedLogin = await request('/api/auth/login', {
       method: 'POST',
@@ -709,6 +1024,7 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
     assert.equal(paidWebhook.response.status, 200)
   }
   assert.equal(shipmentRequestCounts.get('AUR-MIDTRANS-PAID'), 1)
+  assert.equal(smtpMessages.filter((message) => message.includes('WAYBILL-AUR-MIDTRANS-PAID')).length, 1)
   const paidShipmentBody = shipmentBodies.find((body) => body.reference_id === 'AUR-MIDTRANS-PAID')
   assert.equal(paidShipmentBody.origin_address, '1 Warehouse Street, Menteng, Jakarta')
   assert.equal(paidShipmentBody.origin_postal_code, 54321)
@@ -743,9 +1059,59 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
     assert.equal(failedWebhook.response.status, 200)
   }
 
+  const retryOrderNumber = `AUR-RETRY-${Date.now()}`
+  const retryOrderDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  retryOrderDatabase.transaction(() => {
+    retryOrderDatabase.prepare(`
+      INSERT INTO orders (
+        order_number, subtotal, shipping, total, shipping_method, shipping_address,
+        shipping_rate_id, payment_method, payment_status, fulfillment_status,
+        customer_email, currency_code
+      ) VALUES (?, 6720000, 240000, 6960000, 'standard', ?, 'jne:reg', 'midtrans', 'paid', 'processing', ?, 'IDR')
+    `).run(
+      retryOrderNumber,
+      JSON.stringify({
+        name: 'Retry Customer',
+        email: 'retry@example.com',
+        phone: '+62 812 3456 7890',
+        address: '1 Example Street',
+        district: 'Menteng',
+        city: 'Jakarta',
+        province: 'DKI Jakarta',
+        postalCode: '12345',
+        country: 'Indonesia',
+      }),
+      'retry@example.com',
+    )
+    retryOrderDatabase.prepare(`
+      INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
+      VALUES ((SELECT id FROM orders WHERE order_number = ?), 1, 'Sculpted Wool Blazer', 6720000, 'S', 1)
+    `).run(retryOrderNumber)
+  })()
+  const retryOrder = retryOrderDatabase.prepare('SELECT id FROM orders WHERE order_number = ?').get(retryOrderNumber)
+  retryOrderDatabase.close()
+  const createdRetryShipment = await request(`/api/admin/orders/${retryOrder.id}/shipment/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: '{}',
+  })
+  assert.equal(createdRetryShipment.response.status, 200)
+  assert.equal(createdRetryShipment.body.alreadyExists, false)
+  assert.equal(createdRetryShipment.body.shipment.trackingNumber, `WAYBILL-${retryOrderNumber}`)
+  const retryShipmentAgain = await request(`/api/admin/orders/${retryOrder.id}/shipment/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: '{}',
+  })
+  assert.equal(retryShipmentAgain.response.status, 200)
+  assert.equal(retryShipmentAgain.body.alreadyExists, true)
+  assert.equal(shipmentRequestCounts.get(retryOrderNumber), 1)
+
   const checkedDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
   const paymentOrders = checkedDatabase.prepare(`
-    SELECT order_number AS orderNumber, payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus
+    SELECT id, order_number AS orderNumber, payment_status AS paymentStatus,
+      fulfillment_status AS fulfillmentStatus, tracking_id AS trackingId,
+      shipping_status AS shippingStatus, shipping_error AS shippingError
     FROM orders WHERE midtrans_order_id LIKE 'AUR-MIDTRANS-%'
   `).all()
   const paidOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-PAID')
@@ -753,10 +1119,27 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
   const shipmentFailureOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-SHIP-FAIL')
   assert.equal(paidOrder.paymentStatus, 'paid')
   assert.equal(paidOrder.fulfillmentStatus, 'processing')
+  assert.equal(paidOrder.trackingId, 'TRACKING-AUR-MIDTRANS-PAID')
+  assert.equal(paidOrder.shippingStatus, null)
   assert.equal(failedOrder.paymentStatus, 'failed')
   assert.equal(failedOrder.fulfillmentStatus, 'cancelled')
   assert.equal(shipmentFailureOrder.paymentStatus, 'paid')
   assert.equal(shipmentRequestCounts.get('AUR-MIDTRANS-SHIP-FAIL'), 1)
+  assert.match(shipmentFailureOrder.shippingError, /Penyedia pengiriman gagal/)
+  const retryExistingShipment = await request(`/api/admin/orders/${paidOrder.id}/shipment/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: '{}',
+  })
+  assert.equal(retryExistingShipment.response.status, 200)
+  assert.equal(retryExistingShipment.body.alreadyExists, true)
+  assert.equal(shipmentRequestCounts.get('AUR-MIDTRANS-PAID'), 1)
+  const resendAlreadySentEmail = await request(`/api/admin/orders/${paidOrder.id}/shipment/resend-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: '{}',
+  })
+  assert.equal(resendAlreadySentEmail.response.status, 409)
   const orderStatus = await request('/api/order-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -829,9 +1212,49 @@ test('expired unpaid orders are cancelled and stock is restored once', async () 
   const restoredProduct = restoredInventory.body.products.find((product) => product.id === 2)
   assert.equal(restoredProduct.stockBySize.M, 3)
 
+  const manualCancelCheckout = await request('/api/checkout', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': '00000000-0000-4000-8000-000000000004',
+      Cookie: sharedCustomerCookie,
+    },
+    body: JSON.stringify({
+      items: [{ id: 2, size: 'M', quantity: 1 }],
+      address: {
+        name: 'Readiness Check',
+        email: 'readiness-check@example.com',
+        phone: '+62 812 3456 7890',
+        address: '1 Example Street',
+        district: 'Menteng',
+        city: 'Jakarta',
+        province: 'DKI Jakarta',
+        postalCode: '12345',
+        country: 'Indonesia',
+      },
+      shippingRateId: 'jne:reg',
+      shippingRatePrice: 240000,
+      shippingPrice: 0,
+      paymentMethod: 'sandbox',
+    }),
+  })
+  assert.equal(manualCancelCheckout.response.status, 201)
+  const manualCancelOrder = await request(`/api/admin/orders/${manualCancelCheckout.body.order.id}/cancel`, {
+    method: 'POST',
+    headers: { Cookie: sharedAdminCookie },
+  })
+  assert.equal(manualCancelOrder.response.status, 200)
+  const duplicateManualCancel = await request(`/api/admin/orders/${manualCancelCheckout.body.order.id}/cancel`, {
+    method: 'POST',
+    headers: { Cookie: sharedAdminCookie },
+  })
+  assert.equal(duplicateManualCancel.response.status, 409)
+  const afterManualCancelInventory = await request('/api/admin/products', { headers: { Cookie: sharedAdminCookie } })
+  assert.equal(afterManualCancelInventory.body.products.find((product) => product.id === 2).stockBySize.M, 3)
+
+  const paidOrderNumber = `AUR-PAID-${Date.now()}`
   const paidDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
   paidDatabase.transaction(() => {
-    const orderNumber = `AUR-PAID-${Date.now()}`
     const insertOrder = paidDatabase.prepare(`
       INSERT INTO orders (
         order_number, user_id, subtotal, shipping, total, shipping_method,
@@ -842,7 +1265,7 @@ test('expired unpaid orders are cancelled and stock is restored once', async () 
     const subtotal = 1000000
     const shipping = 240000
     insertOrder.run(
-      orderNumber,
+      paidOrderNumber,
       subtotal,
       shipping,
       subtotal + shipping,
@@ -863,11 +1286,21 @@ test('expired unpaid orders are cancelled and stock is restored once', async () 
     paidDatabase.prepare(`
       INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
       VALUES ((SELECT id FROM orders WHERE order_number = ?), 2, 'Relaxed Leather Trench', ?, 'M', 1)
-    `).run(orderNumber, subtotal)
+    `).run(paidOrderNumber, subtotal)
     paidDatabase.prepare('UPDATE product_inventory SET quantity = quantity - 1, updated_at = CURRENT_TIMESTAMP WHERE product_id = 2 AND size = ?')
       .run('M')
   })()
   paidDatabase.close()
+
+  const paidOrderDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const paidOrder = paidOrderDatabase.prepare('SELECT id FROM orders WHERE order_number = ?').get(paidOrderNumber)
+  paidOrderDatabase.close()
+  const rejectPaidCancellation = await request(`/api/admin/orders/${paidOrder.id}/cancel`, {
+    method: 'POST',
+    headers: { Cookie: sharedAdminCookie },
+  })
+  assert.equal(rejectPaidCancellation.response.status, 409)
+  assert.match(rejectPaidCancellation.body.error, /manually in Midtrans/)
 
   const paidSweep = await request('/api/admin/orders/expire-reservations', {
     method: 'POST',
