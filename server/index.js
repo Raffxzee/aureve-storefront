@@ -16,6 +16,12 @@ import {
   validateMidtransServerKey,
   verifyMidtransSignature,
 } from './midtrans.js'
+import {
+  createShipment,
+  getFallbackShippingRates,
+  getMissingShippingConfigVariables,
+  getShippingRates,
+} from './shipping.js'
 
 const envFilePath = fileURLToPath(new URL('../.env', import.meta.url))
 if (process.env.NODE_ENV !== 'test' && typeof process.loadEnvFile === 'function' && existsSync(envFilePath)) {
@@ -38,9 +44,36 @@ const appBaseUrl = process.env.APP_BASE_URL?.trim().replace(/\/+$/, '')
 const midtransServerKey = process.env.MIDTRANS_SERVER_KEY?.trim() || ''
 const midtransSignatureSecretKey = process.env.MIDTRANS_SIGNATURE_SECRET_KEY?.trim() || ''
 const midtransIsProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true'
+const shippingProvider = process.env.SHIPPING_PROVIDER?.trim().toLowerCase() || 'none'
+const shippingConfig = {
+  apiKey: process.env.SHIPPING_API_KEY?.trim() || '',
+  baseUrl: process.env.SHIPPING_BASE_URL?.trim() || '',
+  originContactName: process.env.SHIPPING_ORIGIN_CONTACT_NAME?.trim() || '',
+  originContactPhone: process.env.SHIPPING_ORIGIN_CONTACT_PHONE?.trim() || '',
+  originContactEmail: process.env.SHIPPING_ORIGIN_CONTACT_EMAIL?.trim() || '',
+  originAddress: process.env.SHIPPING_ORIGIN_ADDRESS?.trim() || '',
+  originCity: process.env.SHIPPING_ORIGIN_CITY?.trim() || '',
+  originDistrict: process.env.SHIPPING_ORIGIN_DISTRICT?.trim() || '',
+  originPostalCode: process.env.SHIPPING_ORIGIN_POSTAL_CODE?.trim() || '',
+  couriers: process.env.SHIPPING_COURIERS?.trim() || 'jne,jnt,sicepat,anteraja,pos,tiki',
+  allowMissingApiKey: process.env.NODE_ENV === 'test',
+  allowInsecureHttp: process.env.NODE_ENV === 'test',
+}
+if (shippingProvider === 'biteship') {
+  const missingShippingConfig = getMissingShippingConfigVariables(shippingConfig, {
+    includeShipmentContact: true,
+    allowMissingApiKey: false,
+  })
+  if (missingShippingConfig.length) {
+    console.warn(`Biteship configuration is incomplete. Missing environment variables: ${missingShippingConfig.join(', ')}`)
+  }
+}
 const orderReservationMinutes = Number(process.env.ORDER_RESERVATION_MINUTES || 45)
 const dummyPasswordHash = bcrypt.hashSync('aureve-invalid-password', 12)
 validateMidtransServerKey(midtransServerKey, midtransIsProduction)
+if (!['biteship', 'komerce', 'none'].includes(shippingProvider)) {
+  throw new Error('SHIPPING_PROVIDER must be biteship, komerce, or none.')
+}
 const appBaseUrlIsHttps = (() => {
   try {
     return new URL(appBaseUrl).protocol === 'https:'
@@ -144,6 +177,9 @@ database.exec(`
     shipping_method TEXT NOT NULL,
     shipping_address TEXT NOT NULL,
     shipping_carrier TEXT,
+    shipping_service TEXT,
+    shipping_rate_id TEXT,
+    shipping_booking_started_at INTEGER,
     tracking_number TEXT,
     tracking_url TEXT,
     payment_method TEXT NOT NULL,
@@ -151,6 +187,7 @@ database.exec(`
     midtrans_order_id TEXT,
     midtrans_gross_amount INTEGER,
     midtrans_redirect_url TEXT,
+    order_status_token_hash TEXT,
     fulfillment_status TEXT NOT NULL DEFAULT 'processing',
     reservation_expires_at INTEGER,
     checkout_ip TEXT,
@@ -183,10 +220,20 @@ database.exec(`
     audience TEXT NOT NULL DEFAULT 'unisex',
     sizes TEXT NOT NULL,
     gallery TEXT NOT NULL,
+    weight_grams INTEGER NOT NULL DEFAULT 0,
+    length_cm INTEGER NOT NULL DEFAULT 0,
+    width_cm INTEGER NOT NULL DEFAULT 0,
+    height_cm INTEGER NOT NULL DEFAULT 0,
     description TEXT NOT NULL DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS favorites (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, product_id)
   );
   CREATE TABLE IF NOT EXISTS product_inventory (
     product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
@@ -247,6 +294,16 @@ if (!productColumns.some((column) => column.name === 'currency_code')) {
     database.exec("UPDATE products SET price = price * 16000, currency_code = 'IDR'")
   })()
 }
+for (const [column, definition] of [
+  ['weight_grams', 'INTEGER NOT NULL DEFAULT 0'],
+  ['length_cm', 'INTEGER NOT NULL DEFAULT 0'],
+  ['width_cm', 'INTEGER NOT NULL DEFAULT 0'],
+  ['height_cm', 'INTEGER NOT NULL DEFAULT 0'],
+]) {
+  if (!productColumns.some((existing) => existing.name === column)) {
+    database.exec(`ALTER TABLE products ADD COLUMN ${column} ${definition}`)
+  }
+}
 
 const orderColumns = database.pragma('table_info(orders)')
 if (!orderColumns.some((column) => column.name === 'currency_code')) {
@@ -290,6 +347,16 @@ if (!orderColumns.some((column) => column.name === 'midtrans_gross_amount')) {
 if (!orderColumns.some((column) => column.name === 'midtrans_redirect_url')) {
   database.exec('ALTER TABLE orders ADD COLUMN midtrans_redirect_url TEXT')
 }
+for (const [column, definition] of [
+  ['shipping_service', 'TEXT'],
+  ['shipping_rate_id', 'TEXT'],
+  ['shipping_booking_started_at', 'INTEGER'],
+  ['order_status_token_hash', 'TEXT'],
+]) {
+  if (!orderColumns.some((existing) => existing.name === column)) {
+    database.exec(`ALTER TABLE orders ADD COLUMN ${column} ${definition}`)
+  }
+}
 const orderUserColumn = database.pragma('table_info(orders)').find((column) => column.name === 'user_id')
 if (orderUserColumn?.notnull) {
   database.pragma('foreign_keys = OFF')
@@ -306,6 +373,9 @@ if (orderUserColumn?.notnull) {
           shipping_method TEXT NOT NULL,
           shipping_address TEXT NOT NULL,
           shipping_carrier TEXT,
+          shipping_service TEXT,
+          shipping_rate_id TEXT,
+          shipping_booking_started_at INTEGER,
           tracking_number TEXT,
           tracking_url TEXT,
           payment_method TEXT NOT NULL,
@@ -313,6 +383,7 @@ if (orderUserColumn?.notnull) {
           midtrans_order_id TEXT,
           midtrans_gross_amount INTEGER,
           midtrans_redirect_url TEXT,
+          order_status_token_hash TEXT,
           fulfillment_status TEXT NOT NULL DEFAULT 'processing',
           reservation_expires_at INTEGER,
           checkout_ip TEXT,
@@ -321,14 +392,14 @@ if (orderUserColumn?.notnull) {
         );
         INSERT INTO orders_guest_checkout (
           id, order_number, user_id, subtotal, shipping, total, shipping_method,
-          shipping_address, shipping_carrier, tracking_number, tracking_url,
+          shipping_address, shipping_carrier, shipping_service, shipping_rate_id, shipping_booking_started_at, tracking_number, tracking_url,
           payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
-          fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
+          order_status_token_hash, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         )
         SELECT id, order_number, user_id, subtotal, shipping, total, shipping_method,
-          shipping_address, shipping_carrier, tracking_number, tracking_url,
+          shipping_address, shipping_carrier, shipping_service, shipping_rate_id, shipping_booking_started_at, tracking_number, tracking_url,
           payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
-          fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
+          order_status_token_hash, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         FROM orders;
         DROP TABLE orders;
         ALTER TABLE orders_guest_checkout RENAME TO orders;
@@ -504,6 +575,20 @@ const checkoutLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many checkout attempts. Please wait and try again.' },
+})
+const shippingRatesLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many shipping rate requests. Please wait and try again.' },
+})
+const orderStatusLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many order status requests. Please wait and try again.' },
 })
 
 const allowedImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
@@ -698,12 +783,20 @@ function presentProduct(row) {
     ...row,
     currencyCode: row.currency_code,
     unitsSold: row.units_sold || 0,
+    weightGrams: row.weight_grams,
+    lengthCm: row.length_cm,
+    widthCm: row.width_cm,
+    heightCm: row.height_cm,
     sizes: JSON.parse(row.sizes),
     gallery: JSON.parse(row.gallery),
     stockBySize,
     isActive: Boolean(row.is_active),
     currency_code: undefined,
     units_sold: undefined,
+    weight_grams: undefined,
+    length_cm: undefined,
+    width_cm: undefined,
+    height_cm: undefined,
     is_active: undefined,
     created_at: undefined,
     updated_at: undefined,
@@ -722,6 +815,10 @@ function validateProduct(input) {
   const material = typeof input.material === 'string' ? input.material.trim() : ''
   const description = typeof input.description === 'string' ? input.description.trim() : ''
   const price = Number(input.price)
+  const weightGrams = Number(input.weightGrams)
+  const lengthCm = Number(input.lengthCm)
+  const widthCm = Number(input.widthCm)
+  const heightCm = Number(input.heightCm)
   const audience = input.audience
   const sizes = Array.isArray(input.sizes) ? input.sizes : []
   const gallery = Array.isArray(input.gallery) ? input.gallery : []
@@ -734,7 +831,11 @@ function validateProduct(input) {
   if (!sizes.length || sizes.length > 12 || sizes.some((size) => typeof size !== 'string' || !size.trim() || size.length > 24)) return { error: 'Add between 1 and 12 valid sizes.' }
   if (!validImages) return { error: 'Add between 1 and 5 valid image files or http(s) image URLs.' }
   if (description.length > 2000) return { error: 'Product description must be 2000 characters or less.' }
-  return { value: { name, price, category, color, material, audience, sizes, gallery, description } }
+  if (!Number.isSafeInteger(weightGrams) || weightGrams < 1 || weightGrams > 1000000) return { error: 'Enter a product weight between 1 and 1,000,000 grams.' }
+  if ([lengthCm, widthCm, heightCm].some((dimension) => !Number.isSafeInteger(dimension) || dimension < 1 || dimension > 500)) {
+    return { error: 'Enter product dimensions between 1 and 500 centimeters.' }
+  }
+  return { value: { name, price, category, color, material, audience, sizes, gallery, description, weightGrams, lengthCm, widthCm, heightCm } }
 }
 
 function validateArticle(input) {
@@ -772,12 +873,83 @@ function validateContactDetails(input) {
   return { value: { email, whatsapp, instagram, phone } }
 }
 
-function calculateShipping(shippingMethod, subtotal) {
-  if (!Number.isSafeInteger(subtotal) || subtotal < 0) {
-    throw new Error('Order subtotal must be a non-negative integer.')
+function getShippingItems(items) {
+  if (!Array.isArray(items) || items.length === 0 || items.length > 20) {
+    const error = new Error('Your bag is empty or contains too many items.')
+    error.status = 400
+    throw error
   }
-  if (shippingMethod === 'express') return 400000
-  return subtotal >= 8000000 ? 0 : 240000
+  const requestedItems = items.map((item) => {
+    const id = Number(item?.id)
+    if (!item || typeof item !== 'object' || Array.isArray(item)
+      || !Number.isSafeInteger(id) || id < 1 || typeof item.quantity !== 'number'
+      || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 10) {
+      const error = new Error('One or more items in your bag are invalid.')
+      error.status = 400
+      throw error
+    }
+    return { id, quantity: item.quantity }
+  })
+  if (requestedItems.reduce((sum, item) => sum + item.quantity, 0) > 20) {
+    const error = new Error('An order can reserve at most 20 units.')
+    error.status = 400
+    throw error
+  }
+  const productIds = [...new Set(requestedItems.map((item) => item.id))]
+  const products = new Map(database.prepare(`
+    SELECT id, name, price, weight_grams AS weightGrams, length_cm AS lengthCm,
+      width_cm AS widthCm, height_cm AS heightCm, description
+    FROM products WHERE is_active = 1 AND id IN (${productIds.map(() => '?').join(',')})
+  `).all(...productIds).map((product) => [product.id, product]))
+  if (products.size !== productIds.length) {
+    const error = new Error('One or more products are unavailable.')
+    error.status = 400
+    throw error
+  }
+  return requestedItems.map(({ id, quantity }) => {
+    const product = products.get(id)
+    return { ...product, value: product.price, quantity }
+  })
+}
+
+function getShippingAddressMissingFields(address) {
+  const missingFields = new Set()
+  const requiredFields = [
+    ['contactName', address?.name],
+    ['contactEmail', address?.email],
+    ['contactPhone', address?.phone],
+    ['address', address?.address],
+    ['district', address?.district],
+    ['city', address?.city],
+    ['province', address?.province],
+    ['postalCode', address?.postalCode],
+    ['country', address?.country],
+  ]
+  for (const [field, value] of requiredFields) {
+    if (typeof value !== 'string' || !value.trim()) missingFields.add(field)
+  }
+  if (typeof address?.name === 'string' && (address.name.trim().length < 2 || address.name.trim().length > 120)) {
+    missingFields.add('contactName')
+  }
+  if (typeof address?.email === 'string' && (
+    address.email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.email.trim())
+  )) missingFields.add('contactEmail')
+  if (typeof address?.phone === 'string' && (
+    address.phone.trim().length > 32 || !/^\+\d[\d\s().-]{6,30}$/.test(address.phone.trim())
+  )) missingFields.add('contactPhone')
+  if (typeof address?.address === 'string' && (
+    address.address.trim().length < 10 || address.address.trim().length > 240
+  )) missingFields.add('address')
+  for (const field of ['district', 'city', 'province']) {
+    if (typeof address?.[field] === 'string' && address[field].trim().length > 100) missingFields.add(field)
+  }
+  if (typeof address?.postalCode === 'string' && !/^\d{5}$/.test(address.postalCode.trim())) {
+    missingFields.add('postalCode')
+  }
+  if (typeof address?.country === 'string' && address.country.trim() !== 'Indonesia') {
+    missingFields.add('country')
+  }
+  return requiredFields.map(([field]) => field).filter((field) => missingFields.has(field))
 }
 
 function isSecureTrackingUrl(value) {
@@ -815,9 +987,58 @@ async function createMidtransSnapTransaction(transaction) {
   return result.redirect_url
 }
 
+const asyncRoute = (handler) => (request, response, next) => {
+  Promise.resolve(handler(request, response, next)).catch(next)
+}
+
 app.get('/api/health', (_request, response) => response.json({ status: 'ok' }))
 
-app.post('/api/payments/webhook', (request, response) => {
+app.post('/api/shipping/rates', shippingRatesLimiter, async (request, response) => {
+  const { address, items } = request.body
+  const missingFields = getShippingAddressMissingFields(address)
+  if (missingFields.length) {
+    return response.status(400).json({
+      error: 'Alamat tujuan belum lengkap atau tidak valid.',
+      missingFields,
+    })
+  }
+  try {
+    const shippingItems = getShippingItems(items)
+    const subtotal = shippingItems.reduce((sum, item) => sum + item.price * item.quantity, 0)
+    if (!Number.isSafeInteger(subtotal)) {
+      return response.status(400).json({ error: 'The order subtotal is outside the supported range.', missingFields: [] })
+    }
+    if (shippingProvider === 'none') return response.json({ rates: getFallbackShippingRates(subtotal) })
+    if (shippingProvider !== 'biteship') {
+      return response.status(503).json({
+        error: 'Pengiriman belum dikonfigurasi. Hubungi admin.',
+        missingFields: ['SHIPPING_PROVIDER'],
+      })
+    }
+    const missingConfig = getMissingShippingConfigVariables(shippingConfig)
+    if (missingConfig.length) {
+      return response.status(503).json({
+        error: 'Pengiriman belum dikonfigurasi. Hubungi admin.',
+        missingFields: missingConfig,
+      })
+    }
+    const carrierRates = await getShippingRates({ address, items: shippingItems, config: shippingConfig })
+    const rates = carrierRates.map((rate) => ({
+      ...rate,
+      carrierPrice: rate.price,
+      price: subtotal >= 8000000 ? 0 : rate.price,
+    }))
+    response.json({ rates })
+  } catch (error) {
+    const status = [400, 503, 502].includes(error.status) ? error.status : 502
+    response.status(status).json({
+      error: error.message || 'Penyedia pengiriman gagal memuat tarif.',
+      missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+    })
+  }
+})
+
+app.post('/api/payments/webhook', asyncRoute(async (request, response) => {
   if (!midtransSignatureSecretKey) {
     return response.status(503).json({ error: 'Midtrans webhook signature verification is not configured.' })
   }
@@ -841,6 +1062,7 @@ app.post('/api/payments/webhook', (request, response) => {
 
   const paymentStatus = mapMidtransTransactionStatus(notification.transaction_status, notification.fraud_status)
   if (paymentStatus === 'pending') return response.status(200).json({ success: true })
+  let shouldCreateShipment = false
   database.transaction(() => {
     const currentOrder = database.prepare(`
       SELECT id, payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus
@@ -848,12 +1070,26 @@ app.post('/api/payments/webhook', (request, response) => {
     `).get(order.id)
     if (!currentOrder) return
     if (paymentStatus === 'paid') {
-      if (currentOrder.paymentStatus === 'paid') return
-      const updated = database.prepare(`
-        UPDATE orders SET payment_status = 'paid'
-        WHERE id = ? AND payment_status != 'paid'
-      `).run(order.id)
-      if (!updated.changes) return
+      if (currentOrder.paymentStatus !== 'paid') {
+        const updated = database.prepare(`
+          UPDATE orders SET payment_status = 'paid'
+          WHERE id = ? AND payment_status = 'pending'
+        `).run(order.id)
+        if (!updated.changes) return
+        recordSystemAudit('system', 'payment_status_changed', 'order', order.id, {
+          provider: 'midtrans',
+          from: currentOrder.paymentStatus,
+          to: paymentStatus,
+        })
+      }
+      if (shippingProvider === 'biteship') {
+        const shipmentLock = database.prepare(`
+          UPDATE orders SET shipping_booking_started_at = ?
+          WHERE id = ? AND payment_status = 'paid'
+            AND tracking_number IS NULL AND shipping_booking_started_at IS NULL
+        `).run(Date.now(), order.id)
+        shouldCreateShipment = shipmentLock.changes === 1
+      }
     } else {
       const updated = database.prepare(`
         UPDATE orders SET payment_status = 'failed', fulfillment_status = 'cancelled'
@@ -870,14 +1106,68 @@ app.post('/api/payments/webhook', (request, response) => {
       for (const item of items) {
         restoreStock.run(item.quantity, item.productId, item.size)
       }
+      recordSystemAudit('system', 'payment_status_changed', 'order', order.id, {
+        provider: 'midtrans',
+        from: currentOrder.paymentStatus,
+        to: paymentStatus,
+      })
     }
-    recordSystemAudit('system', 'payment_status_changed', 'order', order.id, {
-      provider: 'midtrans',
-      from: currentOrder.paymentStatus,
-      to: paymentStatus,
-    })
   })()
+  if (shouldCreateShipment) {
+    try {
+      const shipmentOrder = database.prepare(`
+        SELECT order_number AS orderNumber, shipping_address AS shippingAddress,
+          shipping_rate_id AS shippingRateId
+        FROM orders WHERE id = ?
+      `).get(order.id)
+      const items = database.prepare(`
+        SELECT order_items.product_id AS id, order_items.product_name AS name,
+          order_items.unit_price AS value, order_items.quantity,
+          products.description, products.weight_grams AS weightGrams,
+          products.length_cm AS lengthCm, products.width_cm AS widthCm,
+          products.height_cm AS heightCm
+        FROM order_items JOIN products ON products.id = order_items.product_id
+        WHERE order_items.order_id = ? ORDER BY order_items.id
+      `).all(order.id)
+      const shipment = await createShipment({
+        ...shipmentOrder,
+        address: JSON.parse(shipmentOrder.shippingAddress),
+        items,
+      }, { config: shippingConfig })
+      database.prepare(`
+        UPDATE orders
+        SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?, shipping_booking_started_at = NULL
+        WHERE id = ? AND payment_status = 'paid' AND tracking_number IS NULL
+      `).run(shipment.carrier, shipment.trackingNumber, shipment.trackingUrl, order.id)
+      recordSystemAudit('system', 'shipment_created', 'order', order.id, {
+        provider: 'biteship',
+        carrier: shipment.carrier,
+        trackingNumber: shipment.trackingNumber,
+      })
+    } catch (error) {
+      database.prepare('UPDATE orders SET shipping_booking_started_at = NULL WHERE id = ? AND tracking_number IS NULL')
+        .run(order.id)
+      recordSystemAudit('system', 'shipment_creation_failed', 'order', order.id, {
+        provider: 'biteship',
+        error: error.message,
+      })
+    }
+  }
   response.status(200).json({ success: true })
+}))
+
+app.post('/api/order-status', orderStatusLimiter, (request, response) => {
+  const token = request.body?.token
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) {
+    return response.status(400).json({ error: 'A valid order status access token is required.' })
+  }
+  const order = database.prepare(`
+    SELECT order_number AS orderNumber, total, currency_code AS currencyCode,
+      payment_status AS paymentStatus
+    FROM orders WHERE order_status_token_hash = ? AND payment_method = 'midtrans'
+  `).get(hashToken(token))
+  if (!order) return response.status(404).json({ error: 'Order status is unavailable.' })
+  response.json({ order })
 })
 
 app.get('/api/settings/contact', (_request, response) => {
@@ -1112,39 +1402,43 @@ app.post('/api/admin/auth/logout', (request, response) => {
   response.json({ success: true })
 })
 
-const asyncRoute = (handler) => (request, response, next) => {
-  Promise.resolve(handler(request, response, next)).catch(next)
-}
-
 app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) => {
   const token = request.cookies[sessionCookie]
   const sessionUser = token ? getUserForSession.get(hashToken(token), Date.now()) : null
   const checkoutUser = sessionUser?.role === 'customer' ? sessionUser : null
-  const { items, address, shippingMethod, paymentMethod } = request.body
+  const { items, address, shippingRateId, shippingRatePrice, shippingPrice, paymentMethod, orderStatusToken } = request.body
   const idempotencyKey = request.get('Idempotency-Key') || ''
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(idempotencyKey)) {
     return response.status(400).json({ error: 'A valid checkout idempotency key is required.' })
   }
   const idempotencyKeyHash = hashToken(idempotencyKey)
   const addressFields = ['name', 'email', 'phone', 'address', 'district', 'city', 'province', 'postalCode', 'country']
-  if (!address || addressFields.some((field) => typeof address[field] !== 'string' || !address[field].trim())) {
-    return response.status(400).json({ error: 'Complete all contact and delivery details.' })
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address.email) || address.email.length > 254) {
-    return response.status(400).json({ error: 'Enter a valid email address.' })
+  const missingAddressFields = getShippingAddressMissingFields(address)
+  if (missingAddressFields.length > 0) {
+    return response.status(400).json({
+      error: 'Complete all contact and delivery details.',
+      missingFields: missingAddressFields,
+    })
   }
   if (!Array.isArray(items) || items.length === 0 || items.length > 20) {
     return response.status(400).json({ error: 'Your bag is empty or contains too many items.' })
   }
   const requestedQuantity = items.reduce((sum, item) => sum + (typeof item?.quantity === 'number' ? item.quantity : 0), 0)
   if (requestedQuantity > 20) return response.status(400).json({ error: 'An order can reserve at most 20 units.' })
-  if (!['standard', 'express'].includes(shippingMethod)) return response.status(400).json({ error: 'Choose a valid shipping method.' })
+  if (typeof shippingRateId !== 'string' || !shippingRateId || shippingRateId.length > 120
+    || !Number.isSafeInteger(shippingRatePrice) || shippingRatePrice < 0
+    || !Number.isSafeInteger(shippingPrice) || shippingPrice < 0) {
+    return response.status(400).json({ error: 'Choose a valid shipping rate.' })
+  }
   if (!['sandbox', 'midtrans'].includes(paymentMethod)) return response.status(400).json({ error: 'Choose a valid payment method.' })
   if (paymentMethod === 'midtrans' && !midtransServerKey) {
     return response.status(503).json({ error: 'Midtrans payments are not configured. Set MIDTRANS_SERVER_KEY to enable them.' })
   }
   if (paymentMethod === 'midtrans' && !midtransSignatureSecretKey) {
     return response.status(503).json({ error: 'Midtrans payments are not configured. Set MIDTRANS_SIGNATURE_SECRET_KEY to enable them.' })
+  }
+  if (paymentMethod === 'midtrans' && !/^[a-f0-9]{64}$/i.test(orderStatusToken || '')) {
+    return response.status(400).json({ error: 'A valid order status access token is required.' })
   }
 
   const requestedItems = []
@@ -1164,13 +1458,6 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
     || first.size.localeCompare(second.size) || first.quantity - second.quantity)
   const normalizedAddress = Object.fromEntries(addressFields.map((field) => [field, address[field].trim()]))
   normalizedAddress.email = normalizedAddress.email.toLowerCase()
-  const fieldLimits = { name: 120, email: 254, phone: 32, address: 240, district: 100, city: 100, province: 100, postalCode: 5, country: 60 }
-  if (Object.entries(fieldLimits).some(([field, limit]) => normalizedAddress[field].length > limit)) {
-    return response.status(400).json({ error: 'One or more delivery details are too long.' })
-  }
-  if (!/^\+\d[\d\s().-]{6,30}$/.test(normalizedAddress.phone)) return response.status(400).json({ error: 'Enter a valid phone number with country code.' })
-  if (!/^\d{5}$/.test(normalizedAddress.postalCode)) return response.status(400).json({ error: 'Enter a valid 5-digit postal code.' })
-  if (normalizedAddress.country !== 'Indonesia') return response.status(400).json({ error: 'Only Indonesia delivery is currently supported.' })
   const activeReservationWhere = `
     payment_status IN ('sandbox_pending', 'pending')
     AND fulfillment_status = 'processing'
@@ -1184,13 +1471,17 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
     userId: checkoutUser?.id ?? null,
     items: canonicalItems,
     address: normalizedAddress,
-    shippingMethod,
+    shippingRateId,
+    shippingRatePrice,
+    shippingPrice,
+    orderStatusTokenHash: paymentMethod === 'midtrans' ? hashToken(orderStatusToken) : null,
     paymentMethod,
   })).digest('hex')
   const getExistingCheckout = () => database.prepare(`
     SELECT orders.id, orders.order_number AS orderNumber, orders.subtotal, orders.shipping, orders.total,
       orders.currency_code AS currencyCode, orders.payment_status AS paymentStatus,
-      orders.shipping_method AS shippingMethod, orders.payment_method AS paymentMethod,
+      orders.shipping_method AS shippingMethod, orders.shipping_carrier AS shippingCarrier,
+      orders.shipping_service AS shippingService, orders.payment_method AS paymentMethod,
       orders.midtrans_redirect_url AS midtransRedirectUrl,
       checkout_idempotency.request_fingerprint AS requestFingerprint
     FROM checkout_idempotency JOIN orders ON orders.id = checkout_idempotency.order_id
@@ -1219,6 +1510,8 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
         currencyCode: existing.currencyCode,
         paymentStatus: existing.paymentStatus,
         shippingMethod: existing.shippingMethod,
+        shippingCarrier: existing.shippingCarrier,
+        shippingService: existing.shippingService,
       },
       remainingStock,
       payment: existing.paymentMethod === 'midtrans'
@@ -1258,11 +1551,56 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
   }
 
   const subtotal = normalizedItems.reduce((sum, item) => sum + item.product.price * item.quantity, 0)
-  const shipping = calculateShipping(shippingMethod, subtotal)
+  let carrierRates
+  if (shippingProvider === 'none') {
+    carrierRates = getFallbackShippingRates(subtotal)
+  } else if (shippingProvider === 'biteship') {
+    const missingConfig = getMissingShippingConfigVariables(shippingConfig)
+    if (missingConfig.length) {
+      return response.status(503).json({
+        error: 'Pengiriman belum dikonfigurasi. Hubungi admin.',
+        missingFields: missingConfig,
+      })
+    }
+    try {
+      const shippingItems = getShippingItems(requestedItems)
+      carrierRates = await getShippingRates({ address: normalizedAddress, items: shippingItems, config: shippingConfig })
+    } catch (error) {
+      const status = [400, 503, 502].includes(error.status) ? error.status : 502
+      return response.status(status).json({
+        error: error.message || 'Penyedia pengiriman gagal memuat tarif.',
+        missingFields: Array.isArray(error.missingFields) ? error.missingFields : [],
+      })
+    }
+  } else {
+    return response.status(503).json({
+      error: 'Pengiriman belum dikonfigurasi. Hubungi admin.',
+      missingFields: ['SHIPPING_PROVIDER'],
+    })
+  }
+  const selectedRate = carrierRates.find((rate) => rate.id === shippingRateId)
+  if (!selectedRate) {
+    return response.status(409).json({
+      error: 'The selected shipping rate is no longer available. Refresh delivery options.',
+      missingFields: [],
+    })
+  }
+  const shipping = shippingProvider === 'none'
+    ? selectedRate.price
+    : subtotal >= 8000000 ? 0 : selectedRate.price
+  if (selectedRate.price !== shippingRatePrice || shipping !== shippingPrice) {
+    return response.status(409).json({
+      error: 'The shipping rate changed. Choose a delivery option again.',
+      missingFields: [],
+    })
+  }
   const total = subtotal + shipping
   if (!Number.isSafeInteger(total)) {
     return response.status(400).json({ error: 'The order total is outside the supported range.' })
   }
+  const shippingCarrier = selectedRate.courier
+  const shippingService = selectedRate.service
+  const orderShippingMethod = shippingProvider === 'none' ? shippingRateId : 'carrier'
   const orderNumber = `AUR-${randomBytes(paymentMethod === 'midtrans' ? 16 : 4).toString('hex').toUpperCase()}`
   const createOrder = database.transaction(() => {
     const alreadyCreated = getExistingCheckout()
@@ -1292,21 +1630,26 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
     const result = database.prepare(`
       INSERT INTO orders (
         order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
-        payment_method, payment_status, midtrans_order_id, midtrans_gross_amount,
+        shipping_carrier, shipping_service, shipping_rate_id, payment_method, payment_status,
+        midtrans_order_id, midtrans_gross_amount, order_status_token_hash,
         reservation_expires_at, checkout_ip, customer_email, currency_code
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
     `).run(
       orderNumber,
       checkoutUser?.id ?? null,
       subtotal,
       shipping,
       total,
-      shippingMethod,
+      orderShippingMethod,
       JSON.stringify(normalizedAddress),
+      shippingCarrier,
+      shippingService,
+      shippingRateId,
       paymentMethod,
       initialPaymentStatus,
       midtransOrderId,
       midtransGrossAmount,
+      paymentMethod === 'midtrans' ? hashToken(orderStatusToken) : null,
       reservationExpiresAt,
       request.ip,
       normalizedAddress.email,
@@ -1343,7 +1686,10 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
         total,
         currencyCode: 'IDR',
         paymentStatus: initialPaymentStatus,
-        shippingMethod,
+        shippingMethod: orderShippingMethod,
+        shippingCarrier,
+        shippingService,
+        shippingRateId,
         reservationExpiresAt,
       },
       remainingStock,
@@ -1375,7 +1721,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
           phone: normalizedAddress.phone,
         },
         item_details: itemDetails,
-        callbacks: { finish: `${publicBaseUrl}/?view=orders` },
+        callbacks: { finish: `${publicBaseUrl}/?view=order-status` },
       })
       database.prepare('UPDATE orders SET midtrans_redirect_url = ? WHERE id = ?')
         .run(redirectUrl, createdOrder.order.id)
@@ -1420,7 +1766,8 @@ app.get('/api/orders', requireUser, (request, response) => {
   const orders = database.prepare(`
     SELECT id, order_number AS orderNumber, subtotal, shipping, total, currency_code AS currencyCode, shipping_method AS shippingMethod,
       payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
-      shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber, tracking_url AS trackingUrl,
+      shipping_carrier AS shippingCarrier, shipping_service AS shippingService,
+      tracking_number AS trackingNumber, tracking_url AS trackingUrl,
       created_at AS createdAt
     FROM orders WHERE user_id = ? ORDER BY created_at DESC
   `).all(request.user.id)
@@ -1429,6 +1776,30 @@ app.get('/api/orders', requireUser, (request, response) => {
     FROM order_items WHERE order_id = ? ORDER BY id
   `)
   response.json({ orders: orders.map((order) => ({ ...order, items: getItems.all(order.id) })) })
+})
+
+app.get('/api/favorites', requireUser, (request, response) => {
+  const favorites = database.prepare('SELECT product_id AS productId FROM favorites WHERE user_id = ? ORDER BY created_at DESC, product_id')
+    .all(request.user.id)
+  response.json({ productIds: favorites.map(({ productId }) => productId) })
+})
+
+app.post('/api/favorites/:productId', requireUser, (request, response) => {
+  const productId = Number(request.params.productId)
+  if (!Number.isSafeInteger(productId) || productId < 1) return response.status(404).json({ error: 'Product not found.' })
+  const product = database.prepare('SELECT id FROM products WHERE id = ?').get(productId)
+  if (!product) return response.status(404).json({ error: 'Product not found.' })
+  database.prepare('INSERT OR IGNORE INTO favorites (user_id, product_id) VALUES (?, ?)').run(request.user.id, productId)
+  response.status(200).json({ success: true })
+})
+
+app.delete('/api/favorites/:productId', requireUser, (request, response) => {
+  const productId = Number(request.params.productId)
+  if (!Number.isSafeInteger(productId) || productId < 1) return response.status(404).json({ error: 'Product not found.' })
+  const product = database.prepare('SELECT id FROM products WHERE id = ?').get(productId)
+  if (!product) return response.status(404).json({ error: 'Product not found.' })
+  database.prepare('DELETE FROM favorites WHERE user_id = ? AND product_id = ?').run(request.user.id, productId)
+  response.json({ success: true })
 })
 
 app.get('/api/admin/products', requireAdmin, (_request, response) => {
@@ -1442,8 +1813,13 @@ app.post('/api/admin/products', requireAdmin, (request, response) => {
   const product = result.value
   const createProduct = database.transaction(() => {
     const insert = database.prepare(`
-      INSERT INTO products (name, price, currency_code, category, color, material, audience, sizes, gallery, description)
-      VALUES (@name, @price, 'IDR', @category, @color, @material, @audience, @sizes, @gallery, @description)
+      INSERT INTO products (
+        name, price, currency_code, category, color, material, audience, sizes, gallery, description,
+        weight_grams, length_cm, width_cm, height_cm
+      ) VALUES (
+        @name, @price, 'IDR', @category, @color, @material, @audience, @sizes, @gallery, @description,
+        @weightGrams, @lengthCm, @widthCm, @heightCm
+      )
     `).run({ ...product, sizes: JSON.stringify(product.sizes), gallery: JSON.stringify(product.gallery) })
     syncProductInventory(insert.lastInsertRowid, product.sizes)
     return database.prepare('SELECT * FROM products WHERE id = ?').get(insert.lastInsertRowid)
@@ -1468,7 +1844,8 @@ app.patch('/api/admin/products/:id', requireAdmin, (request, response) => {
       database.prepare(`
         UPDATE products SET name = @name, price = @price, currency_code = 'IDR', category = @category, color = @color,
           material = @material, audience = @audience, sizes = @sizes, gallery = @gallery,
-          description = @description, updated_at = CURRENT_TIMESTAMP WHERE id = @id
+          description = @description, weight_grams = @weightGrams, length_cm = @lengthCm,
+          width_cm = @widthCm, height_cm = @heightCm, updated_at = CURRENT_TIMESTAMP WHERE id = @id
       `).run({ ...product, sizes: JSON.stringify(product.sizes), gallery: JSON.stringify(product.gallery), id: productId })
       syncProductInventory(productId, product.sizes)
     })()
@@ -1600,7 +1977,8 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
     SELECT orders.id, orders.order_number AS orderNumber, orders.subtotal, orders.shipping, orders.total,
       orders.currency_code AS currencyCode,
       orders.shipping_method AS shippingMethod, orders.shipping_address AS shippingAddress,
-      orders.shipping_carrier AS shippingCarrier, orders.tracking_number AS trackingNumber, orders.tracking_url AS trackingUrl,
+      orders.shipping_carrier AS shippingCarrier, orders.shipping_service AS shippingService,
+      orders.tracking_number AS trackingNumber, orders.tracking_url AS trackingUrl,
       orders.payment_method AS paymentMethod, orders.payment_status AS paymentStatus, orders.fulfillment_status AS fulfillmentStatus,
       orders.created_at AS createdAt, users.name AS customerName, users.email AS customerEmail,
       (SELECT COUNT(*) FROM order_items WHERE order_items.order_id = orders.id) AS itemCount

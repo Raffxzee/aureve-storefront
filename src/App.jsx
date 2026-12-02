@@ -1,5 +1,11 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import {
+  checkoutShippingFieldMessages,
+  getCheckoutShippingValidationErrors,
+  getShippingFieldLabel,
+  getShippingRateErrorMessage,
+} from './shippingErrors.js'
 import {
   ArrowRight,
   Check,
@@ -13,6 +19,8 @@ import {
   User,
   X,
 } from 'lucide-react'
+
+const SHOW_WISHLIST = true
 
 const initialProductCatalog = [
   {
@@ -256,7 +264,8 @@ function ZoomableImage({ src, alt, containerClassName }) {
 function App() {
   const [currentView, setCurrentViewState] = useState(() => {
     if (window.location.pathname === '/admin') return 'admin'
-    return new URLSearchParams(window.location.search).get('view') === 'orders' ? 'orders' : 'home'
+    const requestedView = new URLSearchParams(window.location.search).get('view')
+    return ['orders', 'order-status'].includes(requestedView) ? requestedView : 'home'
   })
   const setCurrentView = (view) => {
     const nextView = typeof view === 'function' ? view(currentView) : view
@@ -273,6 +282,7 @@ function App() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [wishlist, setWishlist] = useState([])
+  const [wishlistError, setWishlistError] = useState('')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [authOpen, setAuthOpen] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
@@ -296,8 +306,15 @@ function App() {
   const [adminLoginBusy, setAdminLoginBusy] = useState(false)
   const [checkoutForm, setCheckoutForm] = useState({ firstName: '', lastName: '', email: '', phone: '', address: '', district: '', city: '', province: '', postalCode: '', country: 'Indonesia' })
   const [checkoutError, setCheckoutError] = useState('')
+  const [checkoutMissingFields, setCheckoutMissingFields] = useState([])
   const [checkoutBusy, setCheckoutBusy] = useState(false)
-  const [shippingMethod, setShippingMethod] = useState('standard')
+  const [shippingRates, setShippingRates] = useState([])
+  const [selectedShippingRateId, setSelectedShippingRateId] = useState('')
+  const [shippingRatesLoading, setShippingRatesLoading] = useState(false)
+  const [shippingRatesError, setShippingRatesError] = useState('')
+  const [paymentOrderStatus, setPaymentOrderStatus] = useState(null)
+  const [paymentOrderStatusLoading, setPaymentOrderStatusLoading] = useState(false)
+  const [paymentOrderStatusError, setPaymentOrderStatusError] = useState('')
   const [orderNumber, setOrderNumber] = useState('')
   const [completedOrder, setCompletedOrder] = useState(null)
   const [customerOrders, setCustomerOrders] = useState([])
@@ -320,16 +337,43 @@ function App() {
   const [cmsNotice, setCmsNotice] = useState('')
   const [editingProductId, setEditingProductId] = useState(null)
   const [editingArticleId, setEditingArticleId] = useState(null)
-  const [productDraft, setProductDraft] = useState({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '' })
+  const [productDraft, setProductDraft] = useState({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
   const [articleDraft, setArticleDraft] = useState({ category: '', title: '', image: '', alt: '', excerpt: '', body: '', status: 'draft' })
   const productFormRef = useRef(null)
   const articleFormRef = useRef(null)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
+  const orderStatusTokenRef = useRef('')
+  const favoriteRequestsRef = useRef(new Set())
   const emailVerificationStartedRef = useRef(false)
   const resetPasswordStartedRef = useRef(false)
   const resetPasswordTokenRef = useRef('')
   const [contactDetails, setContactDetails] = useState(initialContactDetails)
   const [contactDraft, setContactDraft] = useState(initialContactDetails)
+  const shippingRequestKey = JSON.stringify({
+    address: checkoutForm,
+    items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
+  })
+
+  const refreshPaymentOrderStatus = useCallback(async () => {
+    const token = window.sessionStorage.getItem('aureve_order_status_token')
+    if (!token) {
+      setPaymentOrderStatusError('Order status access is unavailable in this browser session. Sign in to view your account orders.')
+      return
+    }
+    setPaymentOrderStatusLoading(true)
+    setPaymentOrderStatusError('')
+    try {
+      const { order } = await requestJSON('/api/order-status', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      })
+      setPaymentOrderStatus(order)
+    } catch (requestError) {
+      setPaymentOrderStatusError(requestError.message)
+    } finally {
+      setPaymentOrderStatusLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
     const handleScroll = () => setHeaderSolid(window.scrollY > 12)
@@ -339,7 +383,14 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const handlePopState = () => setCurrentViewState(window.location.pathname === '/admin' ? 'admin' : 'home')
+    const handlePopState = () => {
+      if (window.location.pathname === '/admin') {
+        setCurrentViewState('admin')
+        return
+      }
+      const requestedView = new URLSearchParams(window.location.search).get('view')
+      setCurrentViewState(['orders', 'order-status'].includes(requestedView) ? requestedView : 'home')
+    }
     window.addEventListener('popstate', handlePopState)
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
@@ -351,9 +402,9 @@ function App() {
   useEffect(() => {
     const canonicalPath = currentView === 'admin' ? '/admin' : '/'
     if (window.location.pathname !== canonicalPath) window.history.pushState({}, '', canonicalPath)
-    if (currentView === 'orders') {
+    if (currentView === 'orders' || currentView === 'order-status') {
       const searchParams = new URLSearchParams(window.location.search)
-      if (searchParams.get('view') === 'orders') {
+      if (searchParams.get('view') === currentView) {
         searchParams.delete('view')
         const remainingQuery = searchParams.toString()
         window.history.replaceState({}, '', `${canonicalPath}${remainingQuery ? `?${remainingQuery}` : ''}`)
@@ -447,6 +498,74 @@ function App() {
       })
     return () => { cancelled = true }
   }, [currentView, user])
+
+  useEffect(() => {
+    if (user?.role !== 'customer') {
+      setWishlist([])
+      return
+    }
+    let cancelled = false
+    requestJSON('/api/favorites')
+      .then(({ productIds }) => {
+        if (!cancelled) {
+          setWishlist(productIds)
+          setWishlistError('')
+        }
+      })
+      .catch((requestError) => {
+        if (!cancelled) setWishlistError(requestError.message)
+      })
+    return () => { cancelled = true }
+  }, [user])
+
+  useEffect(() => {
+    if (currentView !== 'checkout' || checkoutStep !== 1) return
+    const request = JSON.parse(shippingRequestKey)
+    const invalidFields = Object.keys(getCheckoutShippingValidationErrors(checkoutForm))
+    if (invalidFields.length || request.items.length === 0) {
+      setShippingRates([])
+      setSelectedShippingRateId('')
+      setShippingRatesLoading(false)
+      setShippingRatesError(request.items.length === 0 ? 'Keranjang kosong. Tambahkan produk sebelum memilih pengiriman.' : '')
+      setCheckoutMissingFields(invalidFields)
+      return
+    }
+
+    let cancelled = false
+    setShippingRates([])
+    setSelectedShippingRateId('')
+    setShippingRatesLoading(true)
+    setShippingRatesError('')
+    setCheckoutMissingFields([])
+    requestJSON('/api/shipping/rates', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    })
+      .then(({ rates }) => {
+        if (cancelled) return
+        if (!Array.isArray(rates) || rates.length === 0) {
+          setShippingRatesError('No delivery services are available for this address. Update your address or try again later.')
+          return
+        }
+        setShippingRates(rates)
+        setSelectedShippingRateId(rates.reduce((lowest, rate) => rate.price < lowest.price ? rate : lowest).id)
+      })
+      .catch((requestError) => {
+        if (cancelled) return
+        if (requestError.status === 400 && Array.isArray(requestError.data?.missingFields)) {
+          setCheckoutMissingFields(requestError.data.missingFields)
+        }
+        setShippingRatesError(getShippingRateErrorMessage(requestError))
+      })
+      .finally(() => {
+        if (!cancelled) setShippingRatesLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [checkoutForm, checkoutStep, currentView, shippingRequestKey])
+
+  useEffect(() => {
+    if (currentView === 'order-status') refreshPaymentOrderStatus()
+  }, [currentView, refreshPaymentOrderStatus])
 
   useEffect(() => {
     if (currentView !== 'admin' || user?.role !== 'admin') return
@@ -551,8 +670,50 @@ function App() {
   const subtotal = bag.reduce((sum, item) => sum + item.price * item.quantity, 0)
   const bagItemCount = bag.reduce((count, item) => count + item.quantity, 0)
   const checkoutItemCount = showSuccess ? completedOrder?.itemCount || 0 : bagItemCount
-  const shipping = shippingMethod === 'express' ? 400000 : subtotal >= 8000000 ? 0 : 240000
+  const selectedShippingRate = shippingRates.find((rate) => rate.id === selectedShippingRateId)
+  const shipping = selectedShippingRate?.price ?? 0
   const total = subtotal + shipping
+
+  const updateCheckoutField = (field, value) => {
+    setCheckoutForm((form) => ({ ...form, [field]: value }))
+    const fieldMap = {
+      firstName: 'contactName',
+      lastName: 'contactName',
+      email: 'contactEmail',
+      phone: 'contactPhone',
+    }
+    const validationField = fieldMap[field] || field
+    setCheckoutMissingFields((fields) => fields.filter((missingField) => missingField !== validationField))
+    setCheckoutError('')
+  }
+
+  const handleToggleFavorite = async (productId) => {
+    if (user?.role !== 'customer') {
+      setAuthMode('login')
+      setAuthError('')
+      setAuthNotice('')
+      setAuthOpen(true)
+      return
+    }
+    if (favoriteRequestsRef.current.has(productId)) return
+
+    favoriteRequestsRef.current.add(productId)
+    setWishlistError('')
+    const wasSaved = wishlist.includes(productId)
+    setWishlist((current) => wasSaved
+      ? current.filter((id) => id !== productId)
+      : [...current, productId])
+    try {
+      await requestJSON(`/api/favorites/${productId}`, { method: wasSaved ? 'DELETE' : 'POST' })
+    } catch (requestError) {
+      setWishlist((current) => wasSaved
+        ? current.includes(productId) ? current : [...current, productId]
+        : current.filter((id) => id !== productId))
+      setWishlistError(requestError.message)
+    } finally {
+      favoriteRequestsRef.current.delete(productId)
+    }
+  }
 
   const handleAuthSubmit = async (event) => {
     event.preventDefault()
@@ -649,6 +810,8 @@ function App() {
   const handleLogout = async () => {
     await fetch(user?.role === 'admin' ? '/api/admin/auth/logout' : '/api/auth/logout', { method: 'POST' })
     setUser(null)
+    setWishlist([])
+    setWishlistError('')
     setAuthOpen(false)
   }
 
@@ -695,53 +858,27 @@ function App() {
 
   const advanceCheckout = () => {
     if (checkoutStep === 0) {
-      if (!checkoutForm.firstName.trim()) {
-        setCheckoutError('First name is required')
+      const errors = getCheckoutShippingValidationErrors(checkoutForm)
+      const contactFields = ['contactName', 'contactEmail', 'contactPhone']
+      const invalidFields = contactFields.filter((field) => errors[field])
+      if (invalidFields.length) {
+        setCheckoutMissingFields(invalidFields)
         return
       }
-      if (!checkoutForm.lastName.trim()) {
-        setCheckoutError('Last name is required')
-        return
-      }
-      if (!checkoutForm.email.trim()) {
-        setCheckoutError('Email is required')
-        return
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(checkoutForm.email)) {
-        setCheckoutError('Please enter a valid email address')
-        return
-      }
-      if (!checkoutForm.phone.trim()) {
-        setCheckoutError('Phone is required')
-        return
-      }
+      setCheckoutMissingFields([])
     } else if (checkoutStep === 1) {
-      if (!checkoutForm.address.trim()) {
-        setCheckoutError('Address is required')
+      const errors = getCheckoutShippingValidationErrors(checkoutForm)
+      const invalidFields = Object.keys(errors)
+      setCheckoutMissingFields(invalidFields)
+      if (invalidFields.length) {
         return
       }
-      if (!checkoutForm.district.trim()) {
-        setCheckoutError('District is required')
-        return
-      }
-      if (!checkoutForm.city.trim()) {
-        setCheckoutError('City is required')
-        return
-      }
-      if (!checkoutForm.province.trim()) {
-        setCheckoutError('Province is required')
-        return
-      }
-      if (!checkoutForm.postalCode.trim()) {
-        setCheckoutError('Postal code is required')
-        return
-      }
-      if (!checkoutForm.country.trim()) {
-        setCheckoutError('Country is required')
+      if (shippingRatesLoading || !selectedShippingRate || shippingRatesError) {
         return
       }
     }
     setCheckoutError('')
+    setCheckoutMissingFields([])
     setCheckoutStep((step) => Math.min(step + 1, 2))
   }
 
@@ -750,8 +887,13 @@ function App() {
       setCheckoutError('Your bag is empty.')
       return
     }
+    if (!selectedShippingRate) {
+      setCheckoutError(shippingRatesError || 'Choose an available delivery service before continuing.')
+      return
+    }
     setCheckoutBusy(true)
     setCheckoutError('')
+    setCheckoutMissingFields([])
     try {
       const requestFingerprint = JSON.stringify({
         items: bag.map(({ id, size, quantity }) => ({ id, size, quantity })),
@@ -766,7 +908,9 @@ function App() {
           postalCode: checkoutForm.postalCode,
           country: checkoutForm.country,
         },
-        shippingMethod,
+        shippingRateId: selectedShippingRate.id,
+        shippingRatePrice: selectedShippingRate.carrierPrice,
+        shippingPrice: selectedShippingRate.price,
         paymentMethod: 'midtrans',
       })
       if (checkoutIdempotencyRef.current.fingerprint !== requestFingerprint) {
@@ -779,6 +923,10 @@ function App() {
             }),
           fingerprint: requestFingerprint,
         }
+        orderStatusTokenRef.current = Array.from(
+          globalThis.crypto.getRandomValues(new Uint8Array(32)),
+          (byte) => byte.toString(16).padStart(2, '0'),
+        ).join('')
       }
       const response = await fetch('/api/checkout', {
         method: 'POST',
@@ -799,16 +947,23 @@ function App() {
             postalCode: checkoutForm.postalCode,
             country: checkoutForm.country,
           },
-          shippingMethod,
+          shippingRateId: selectedShippingRate.id,
+          shippingRatePrice: selectedShippingRate.carrierPrice,
+          shippingPrice: selectedShippingRate.price,
           paymentMethod: 'midtrans',
+          orderStatusToken: orderStatusTokenRef.current,
         }),
       })
       const result = await response.json()
-      if (!response.ok) throw new Error(result.error || 'Unable to create your order.')
+      if (!response.ok) {
+        if (Array.isArray(result.missingFields)) setCheckoutMissingFields(result.missingFields)
+        throw new Error(result.error || 'Unable to create your order.')
+      }
       if (result.payment?.mode === 'midtrans') {
         if (typeof result.payment.redirect_url !== 'string') {
           throw new Error('Midtrans did not provide a payment redirect URL.')
         }
+        window.sessionStorage.setItem('aureve_order_status_token', orderStatusTokenRef.current)
         window.location.href = result.payment.redirect_url
         return
       }
@@ -836,6 +991,10 @@ function App() {
       sizes: product.sizes.join(', '),
       gallery: product.gallery.join('\n'),
       description: product.description || '',
+      weightGrams: String(product.weightGrams || ''),
+      lengthCm: String(product.lengthCm || ''),
+      widthCm: String(product.widthCm || ''),
+      heightCm: String(product.heightCm || ''),
     })
     setCmsError('')
     setCmsNotice('')
@@ -843,7 +1002,7 @@ function App() {
 
   const resetProductDraft = () => {
     setEditingProductId(null)
-    setProductDraft({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '' })
+    setProductDraft({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
   }
 
   const saveProduct = async (event) => {
@@ -854,6 +1013,10 @@ function App() {
     const payload = {
       ...productDraft,
       price: Number(productDraft.price),
+      weightGrams: Number(productDraft.weightGrams),
+      lengthCm: Number(productDraft.lengthCm),
+      widthCm: Number(productDraft.widthCm),
+      heightCm: Number(productDraft.heightCm),
       sizes: productDraft.sizes.split(',').map((size) => size.trim()).filter(Boolean),
       gallery: productDraft.gallery.split(/\r?\n/).map((image) => image.trim()).filter(Boolean),
     }
@@ -1138,6 +1301,93 @@ function App() {
   }
 
   const renderView = () => {
+    if (currentView === 'order-status') {
+      const statusLabel = !paymentOrderStatus
+        ? paymentOrderStatusLoading ? 'Memeriksa pembayaran' : 'Status pesanan tidak tersedia'
+        : paymentOrderStatus.paymentStatus === 'paid'
+        ? 'Pembayaran diterima'
+        : ['failed', 'expired', 'cancelled'].includes(paymentOrderStatus.paymentStatus)
+          ? 'Pembayaran gagal / kedaluwarsa'
+          : 'Menunggu pembayaran'
+      return (
+        <motion.div key="order-status" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+          <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
+            <p className="nav-label text-[#8A8A86]">Payment status</p>
+            <h1 className="mt-3 font-display text-5xl">{statusLabel}</h1>
+            {paymentOrderStatusLoading && <p className="mt-5 text-sm text-[#686864]">Checking your order…</p>}
+            {paymentOrderStatusError && <p role="alert" className="mt-5 text-sm text-[#B3261E]">{paymentOrderStatusError}</p>}
+            {paymentOrderStatus && !paymentOrderStatusLoading && (
+              <div className="mt-6 border-y border-[#D8D8D4] py-5 text-sm">
+                <p>Order {paymentOrderStatus.orderNumber}</p>
+                <p className="mt-2 text-[#686864]">Total {formatPrice(paymentOrderStatus.total, paymentOrderStatus.currencyCode)}</p>
+              </div>
+            )}
+            <div className="mt-7 flex flex-wrap justify-center gap-3">
+              {(paymentOrderStatus?.paymentStatus === 'pending' || paymentOrderStatusError) && (
+                <button type="button" disabled={paymentOrderStatusLoading} className="border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white disabled:opacity-50" onClick={refreshPaymentOrderStatus}>
+                  Check again
+                </button>
+              )}
+              <button type="button" className="border border-[#D8D8D4] px-6 py-4 text-[10px] uppercase tracking-[0.24em]" onClick={() => setCurrentView('home')}>
+                Continue shopping
+              </button>
+            </div>
+          </section>
+        </motion.div>
+      )
+    }
+
+    if (currentView === 'favorites') {
+      if (user?.role !== 'customer') {
+        return (
+          <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
+            <p className="nav-label text-[#8A8A86]">Your account</p>
+            <h1 className="mt-3 font-display text-5xl">Sign in to view your favorites</h1>
+            <button type="button" className="mt-6 border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white" onClick={() => { setAuthMode('login'); setAuthOpen(true); }}>
+              Sign in
+            </button>
+          </section>
+        )
+      }
+      const favoriteProducts = productCatalog.filter((product) => wishlist.includes(product.id))
+      return (
+        <motion.div key="favorites" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+          <section className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
+            <div className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-6">
+              <div>
+                <p className="nav-label text-[#8A8A86]">Account · {user.email}</p>
+                <h1 className="font-display text-6xl md:text-7xl">Favorites</h1>
+              </div>
+              <div className="flex gap-3">
+                <button type="button" className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.24em]" onClick={() => setCurrentView('orders')}>Order history</button>
+                <button type="button" className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.24em]" onClick={() => setCurrentView('home')}>Continue shopping</button>
+              </div>
+            </div>
+            {wishlistError && <p role="alert" className="mb-6 text-sm text-[#B3261E]">{wishlistError}</p>}
+            {favoriteProducts.length === 0 ? (
+              <div className="border-y border-[#D8D8D4] py-16 text-center">
+                <p className="font-display text-4xl">No favorites yet</p>
+                <p className="mt-2 text-sm text-[#8A8A86]">Products you save will appear here.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+                {favoriteProducts.map((product) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    isSaved
+                    onToggleSaved={() => handleToggleFavorite(product.id)}
+                    onClick={() => openProduct(product)}
+                    onQuickAdd={() => handleQuickAdd(product)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        </motion.div>
+      )
+    }
+
     if (currentView === 'orders') {
       if (!user) {
         return (
@@ -1200,7 +1450,7 @@ function App() {
                       </div>
                       <div className="mt-5 grid gap-4 border-y border-[#D8D8D4] py-4 text-sm sm:grid-cols-2">
                         <div><p className="nav-label text-[#8A8A86]">Payment</p><p className="mt-1">{paymentLabel}</p></div>
-                        <div><p className="nav-label text-[#8A8A86]">Delivery status</p><p className="mt-1">{fulfillmentLabel} · {order.shippingMethod === 'express' ? 'Express' : 'Standard'}</p></div>
+                        <div><p className="nav-label text-[#8A8A86]">Delivery status</p><p className="mt-1">{fulfillmentLabel} · {order.shippingCarrier || (order.shippingMethod === 'express' ? 'Express' : 'Standard')}{order.shippingService ? ` · ${order.shippingService}` : ''}</p></div>
                       </div>
                       <div className="divide-y divide-[#E9E9E6]">
                         {order.items.map((item, index) => (
@@ -1301,6 +1551,7 @@ function App() {
                 </select>
               </label>
             </div>
+            {wishlistError && <p role="alert" className="mb-4 text-sm text-[#B3261E]">{wishlistError}</p>}
             <p className="mb-3 text-xs text-[#686864]" aria-live="polite">{filteredProducts.length} {filteredProducts.length === 1 ? 'piece' : 'pieces'}</p>
             {filteredProducts.length > 0 ? (
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
@@ -1309,9 +1560,7 @@ function App() {
                   key={product.id}
                   product={product}
                   isSaved={wishlist.includes(product.id)}
-                  onToggleSaved={() => setWishlist((current) => current.includes(product.id)
-                    ? current.filter((id) => id !== product.id)
-                    : [...current, product.id])}
+                  onToggleSaved={() => handleToggleFavorite(product.id)}
                   onClick={() => openProduct(product)}
                   onQuickAdd={() => handleQuickAdd(product)}
                 />
@@ -1427,7 +1676,7 @@ function App() {
                       { key: 'size', label: 'Size & fit', content: `Available sizes: ${selectedProduct.sizes.join(', ')}. Detailed garment measurements and fit notes are not available for this item yet.` },
                       { key: 'composition', label: 'Composition', content: selectedProduct.material },
                       { key: 'care', label: 'Care', content: 'Care instructions are not available for this item yet.' },
-                      { key: 'shipping', label: 'Shipping', content: 'Demo estimate: standard delivery takes 3–5 business days; express takes 1–2 business days. Standard shipping is complimentary on orders above Rp8.000.000. No live carrier is connected.' },
+                      { key: 'shipping', label: 'Shipping', content: 'Standard delivery is estimated to take 3–5 business days; express delivery is estimated to take 1–2 business days. Standard shipping is complimentary on orders above Rp8.000.000.' },
                       { key: 'returns', label: 'Returns', content: 'A returns policy has not been configured for this demo store.' },
                     ].map((item) => (
                       <AccordionItem
@@ -1642,6 +1891,10 @@ function App() {
                         <CmsField label="Category" value={productDraft.category} onChange={(value) => setProductValue('category', value)} required />
                         <CmsField label="Color" value={productDraft.color} onChange={(value) => setProductValue('color', value)} required />
                         <CmsField label="Material" value={productDraft.material} onChange={(value) => setProductValue('material', value)} required />
+                        <CmsField label="Package weight (grams)" type="number" value={productDraft.weightGrams} onChange={(value) => setProductValue('weightGrams', value)} required />
+                        <CmsField label="Package length (cm)" type="number" value={productDraft.lengthCm} onChange={(value) => setProductValue('lengthCm', value)} required />
+                        <CmsField label="Package width (cm)" type="number" value={productDraft.widthCm} onChange={(value) => setProductValue('widthCm', value)} required />
+                        <CmsField label="Package height (cm)" type="number" value={productDraft.heightCm} onChange={(value) => setProductValue('heightCm', value)} required />
                         <label className="block"><span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Audience</span><select value={productDraft.audience} onChange={(event) => setProductValue('audience', event.target.value)} className="w-full border-b border-[#D8D8D4] bg-transparent py-3 text-sm"><option value="women">Women</option><option value="men">Men</option><option value="unisex">Unisex</option></select></label>
                         <CmsField label="Sizes (comma separated)" value={productDraft.sizes} onChange={(value) => setProductValue('sizes', value)} required />
                       </div>
@@ -1737,7 +1990,7 @@ function App() {
                                   </button>
                                 </td>
                                 <td className="py-4 pr-4"><p>{order.customerName}</p><p className="mt-1 text-xs text-[#8A8A86]">{order.customerEmail}</p></td>
-                                <td className="py-4 pr-4"><p className="capitalize">{order.shippingMethod}</p><p className="mt-1 text-xs text-[#8A8A86]">{order.shippingAddress.city}, {order.shippingAddress.country}</p></td>
+                                <td className="py-4 pr-4"><p>{order.shippingCarrier || order.shippingMethod}{order.shippingService ? ` · ${order.shippingService}` : ''}</p><p className="mt-1 text-xs text-[#8A8A86]">{order.shippingAddress.city}, {order.shippingAddress.country}</p></td>
                                 <td className="py-4 pr-4">{formatPrice(order.total, order.currencyCode || 'IDR')}</td>
                                 <td className="py-4">
                                   <select
@@ -1933,10 +2186,10 @@ function App() {
                             {!user && <p className="mt-2 text-sm text-[#686864]">No account is needed. We’ll use these details for your order and delivery updates.</p>}
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <InputField label="First name" value={checkoutForm.firstName} onChange={(value) => setCheckoutForm((form) => ({ ...form, firstName: value }))} required />
-                            <InputField label="Last name" value={checkoutForm.lastName} onChange={(value) => setCheckoutForm((form) => ({ ...form, lastName: value }))} required />
-                            <div className="md:col-span-2"><InputField label="Email address" type="email" value={checkoutForm.email} onChange={(value) => setCheckoutForm((form) => ({ ...form, email: value }))} required /></div>
-                            <div className="md:col-span-2"><InputField label="Phone" type="tel" value={checkoutForm.phone} onChange={(value) => setCheckoutForm((form) => ({ ...form, phone: value }))} required /></div>
+                            <InputField label="First name" value={checkoutForm.firstName} onChange={(value) => updateCheckoutField('firstName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <InputField label="Last name" value={checkoutForm.lastName} onChange={(value) => updateCheckoutField('lastName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <div className="md:col-span-2"><InputField label="Email address" type="email" value={checkoutForm.email} onChange={(value) => updateCheckoutField('email', value)} invalid={checkoutMissingFields.includes('contactEmail')} error={checkoutMissingFields.includes('contactEmail') ? checkoutShippingFieldMessages.contactEmail : ''} required /></div>
+                            <div className="md:col-span-2"><InputField label="Phone" type="tel" value={checkoutForm.phone} onChange={(value) => updateCheckoutField('phone', value)} invalid={checkoutMissingFields.includes('contactPhone')} error={checkoutMissingFields.includes('contactPhone') ? checkoutShippingFieldMessages.contactPhone : ''} required /></div>
                           </div>
                         </div>
                       )}
@@ -1948,25 +2201,33 @@ function App() {
                             <h2 className="font-display text-4xl">Delivery information</h2>
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <div className="md:col-span-2"><InputField label="Address" value={checkoutForm.address} onChange={(value) => setCheckoutForm((form) => ({ ...form, address: value }))} required /></div>
-                            <InputField label="District" value={checkoutForm.district} onChange={(value) => setCheckoutForm((form) => ({ ...form, district: value }))} required />
-                            <InputField label="City" value={checkoutForm.city} onChange={(value) => setCheckoutForm((form) => ({ ...form, city: value }))} required />
-                            <InputField label="Province" value={checkoutForm.province} onChange={(value) => setCheckoutForm((form) => ({ ...form, province: value }))} required />
-                            <InputField label="Postal code" value={checkoutForm.postalCode} onChange={(value) => setCheckoutForm((form) => ({ ...form, postalCode: value }))} required />
-                            <div className="md:col-span-2"><InputField label="Country" value={checkoutForm.country} onChange={(value) => setCheckoutForm((form) => ({ ...form, country: value }))} required /></div>
+                            <div className="md:col-span-2"><TextAreaField label="Alamat lengkap (jalan, nomor, RT/RW)" value={checkoutForm.address} onChange={(value) => updateCheckoutField('address', value)} invalid={checkoutMissingFields.includes('address')} error={checkoutMissingFields.includes('address') ? checkoutShippingFieldMessages.address : ''} required /></div>
+                            <InputField label="Kecamatan" value={checkoutForm.district} onChange={(value) => updateCheckoutField('district', value)} invalid={checkoutMissingFields.includes('district')} error={checkoutMissingFields.includes('district') ? checkoutShippingFieldMessages.district : ''} required />
+                            <InputField label="Kota" value={checkoutForm.city} onChange={(value) => updateCheckoutField('city', value)} invalid={checkoutMissingFields.includes('city')} error={checkoutMissingFields.includes('city') ? checkoutShippingFieldMessages.city : ''} required />
+                            <InputField label="Provinsi" value={checkoutForm.province} onChange={(value) => updateCheckoutField('province', value)} invalid={checkoutMissingFields.includes('province')} error={checkoutMissingFields.includes('province') ? checkoutShippingFieldMessages.province : ''} required />
+                            <InputField label="Kode pos" value={checkoutForm.postalCode} onChange={(value) => updateCheckoutField('postalCode', value)} invalid={checkoutMissingFields.includes('postalCode')} error={checkoutMissingFields.includes('postalCode') ? checkoutShippingFieldMessages.postalCode : ''} required />
+                            <div className="md:col-span-2"><InputField label="Negara" value={checkoutForm.country} onChange={(value) => updateCheckoutField('country', value)} invalid={checkoutMissingFields.includes('country')} error={checkoutMissingFields.includes('country') ? checkoutShippingFieldMessages.country : ''} required /></div>
                             <div className="space-y-3 md:col-span-2">
-                              <p className="nav-label text-[#8A8A86]">Shipping method</p>
-                              <div className="grid gap-3 sm:grid-cols-2">
-                                {[
-                                  { id: 'standard', label: 'Standard', timing: '3-5 business days', price: subtotal >= 8000000 ? 'Complimentary' : formatPrice(240000) },
-                                  { id: 'express', label: 'Express', timing: '1-2 business days', price: formatPrice(400000) },
-                                ].map((method) => (
-                                  <button key={method.id} type="button" aria-pressed={shippingMethod === method.id} className={`border p-4 text-left ${shippingMethod === method.id ? 'border-black bg-[#F7F7F5]' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setShippingMethod(method.id)}>
-                                    <span className="flex items-center justify-between text-sm font-medium">{method.label}<span>{method.price}</span></span>
-                                    <span className="mt-2 block text-xs text-[#8A8A86]">{method.timing}</span>
-                                  </button>
-                                ))}
-                              </div>
+                              <p className="nav-label text-[#8A8A86]">Delivery service</p>
+                              {shippingRatesLoading ? (
+                                <p role="status" className="text-sm text-[#686864]">Memuat tarif...</p>
+                              ) : shippingRatesError ? (
+                                <p role="alert" className="text-sm text-[#B3261E]">{shippingRatesError}</p>
+                              ) : shippingRates.length === 0 ? (
+                                <p className="text-sm text-[#686864]">{checkoutMissingFields.length ? 'Lengkapi data yang ditandai agar tarif dapat dimuat.' : 'Tarif belum tersedia. Periksa alamat dan coba lagi.'}</p>
+                              ) : (
+                                <div className="grid gap-3 sm:grid-cols-2">
+                                  {shippingRates.map((rate) => (
+                                    <button key={rate.id} type="button" aria-pressed={selectedShippingRateId === rate.id} className={`border p-4 text-left ${selectedShippingRateId === rate.id ? 'border-black bg-[#F7F7F5]' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setSelectedShippingRateId(rate.id)}>
+                                      <span className="flex items-center justify-between gap-3 text-sm font-medium">{rate.courier} · {rate.service}<span className="shrink-0">{rate.price === 0 ? 'Free' : formatPrice(rate.price)}</span></span>
+                                      <span className="mt-2 block text-xs text-[#8A8A86]">{rate.etd || 'Delivery estimate unavailable'}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {subtotal >= 8000000 && shippingRates.length > 0 && (
+                                <p className="text-xs text-[#686864]">Shipping is complimentary on orders above Rp8.000.000.</p>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1986,12 +2247,15 @@ function App() {
                       )}
 
                       {checkoutError && <p role="alert" className="text-sm text-[#B3261E]">{checkoutError}</p>}
+                      {checkoutMissingFields.length > 0 && (
+                        <p className="text-sm text-[#B3261E]">Lengkapi: {checkoutMissingFields.map(getShippingFieldLabel).join(', ')}</p>
+                      )}
 
                       <div className="flex justify-between gap-4 pt-4">
                         <button type="button" className="border border-[#D8D8D4] px-5 py-3 text-[10px] uppercase tracking-[0.24em] disabled:opacity-30" disabled={checkoutStep === 0} onClick={() => setCheckoutStep((step) => step - 1)}>
                           Back
                         </button>
-                        <button type="button" disabled={checkoutBusy} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
+                        <button type="button" disabled={checkoutBusy || (checkoutStep === 1 && (shippingRatesLoading || !selectedShippingRate || Boolean(shippingRatesError)))} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
                           {checkoutBusy ? 'Opening payment' : checkoutStep === 2 ? 'Continue to payment' : 'Continue'}
                         </button>
                       </div>
@@ -2027,7 +2291,7 @@ function App() {
 
                   <div className="mt-6 space-y-3 text-sm">
                     <div className="flex items-center justify-between"><span>Subtotal</span><span>{formatPrice(showSuccess ? completedOrder?.subtotal || 0 : subtotal)}</span></div>
-                    <div className="flex items-center justify-between"><span>Shipping</span><span>{(showSuccess ? completedOrder?.shipping : shipping) === 0 ? 'Free' : formatPrice(showSuccess ? completedOrder?.shipping || 0 : shipping)}</span></div>
+                    <div className="flex items-center justify-between"><span>Shipping</span><span>{showSuccess ? completedOrder?.shipping === 0 ? 'Free' : formatPrice(completedOrder?.shipping || 0) : selectedShippingRate ? shipping === 0 ? 'Free' : formatPrice(shipping) : 'Choose delivery'}</span></div>
                     <div className="flex items-center justify-between border-t border-[#D8D8D4] pt-3 text-base font-medium"><span>Total</span><span>{formatPrice(showSuccess ? completedOrder?.total || 0 : total)}</span></div>
                   </div>
                 </div>
@@ -2069,15 +2333,14 @@ function App() {
               Shop collection
             </button>
           </div>
+          {wishlistError && <p role="alert" className="mb-4 text-sm text-[#B3261E]">{wishlistError}</p>}
           <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
             {featuredHomeProducts.map((product) => (
               <ProductCard
                 key={product.id}
                 product={product}
                 isSaved={wishlist.includes(product.id)}
-                onToggleSaved={() => setWishlist((current) => current.includes(product.id)
-                  ? current.filter((id) => id !== product.id)
-                  : [...current, product.id])}
+                onToggleSaved={() => handleToggleFavorite(product.id)}
                 onClick={() => openProduct(product)}
                 onQuickAdd={() => handleQuickAdd(product)}
               />
@@ -2339,6 +2602,9 @@ function App() {
                 <div className="space-y-5">
                   <p className="text-sm">Signed in as <strong>{user.email}</strong></p>
                   <div className="flex flex-wrap gap-3">
+                    {user.role === 'customer' && <button type="button" className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.24em]" onClick={() => { setCurrentView('favorites'); setAuthOpen(false); }}>
+                      Favorites
+                    </button>}
                     {user.role === 'customer' && <button type="button" className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.24em]" onClick={() => { setCurrentView('orders'); setAuthOpen(false); }}>
                       Order history
                     </button>}
@@ -2560,9 +2826,11 @@ function ProductCard({ product, onClick, onQuickAdd, isSaved = false, onToggleSa
               {product.name}
             </button>
           </div>
-          <button type="button" className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#D8D8D4] bg-white" aria-label={`${isSaved ? 'Remove' : 'Save'} ${product.name}`} aria-pressed={isSaved} onClick={onToggleSaved}>
-            <Heart className={`h-4 w-4 shrink-0 ${isSaved ? 'fill-black' : ''}`} />
-          </button>
+          {SHOW_WISHLIST && (
+            <button type="button" className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#D8D8D4] bg-white" aria-label={`${isSaved ? 'Remove' : 'Save'} ${product.name}`} aria-pressed={isSaved} onClick={onToggleSaved}>
+              <Heart className={`h-4 w-4 shrink-0 ${isSaved ? 'fill-black' : ''}`} />
+            </button>
+          )}
         </div>
         <div className="flex items-center justify-between">
           <span className="text-sm">{formatPrice(product.price)}</span>
@@ -2593,11 +2861,30 @@ function AccordionItem({ title, content, isOpen, onToggle }) {
   )
 }
 
-function InputField({ label, type = 'text', value, onChange, required = false, autoComplete }) {
+function InputField({ label, type = 'text', value, onChange, required = false, autoComplete, invalid = false, error = '' }) {
   return (
     <label className="block">
       <span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">{label}</span>
-      <input type={type} value={value} onChange={(event) => onChange?.(event.target.value)} required={required} autoComplete={autoComplete} className="w-full border-b border-[#D8D8D4] bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black" placeholder="" />
+      <input type={type} value={value} onChange={(event) => onChange?.(event.target.value)} required={required} autoComplete={autoComplete} aria-invalid={invalid || Boolean(error)} className={`w-full border-b bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black ${invalid || error ? 'border-[#B3261E]' : 'border-[#D8D8D4]'}`} placeholder="" />
+      {error && <span role="alert" className="mt-2 block text-xs text-[#B3261E]">{error}</span>}
+    </label>
+  )
+}
+
+function TextAreaField({ label, value, onChange, required = false, invalid = false, error = '' }) {
+  return (
+    <label className="block">
+      <span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">{label}</span>
+      <textarea
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        required={required}
+        autoComplete="off"
+        aria-invalid={invalid || Boolean(error)}
+        rows={3}
+        className={`w-full resize-y border-b bg-transparent px-0 py-3 text-sm text-black outline-none placeholder:text-[#8A8A86] focus:border-black ${invalid || error ? 'border-[#B3261E]' : 'border-[#D8D8D4]'}`}
+      />
+      {error && <span role="alert" className="mt-2 block text-xs text-[#B3261E]">{error}</span>}
     </label>
   )
 }

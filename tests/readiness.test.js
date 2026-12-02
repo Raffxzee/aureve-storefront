@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { Buffer } from 'node:buffer'
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
@@ -11,16 +13,112 @@ import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 import Database from 'better-sqlite3'
+import {
+  getFallbackShippingRates,
+  getMissingShippingConfigVariables,
+  getShippingRates,
+} from '../server/shipping.js'
+import {
+  getCheckoutShippingValidationErrors,
+  getShippingRateErrorMessage,
+} from '../src/shippingErrors.js'
 
 const projectDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const firstCheckoutKey = '00000000-0000-4000-8000-000000000001'
 const midtransTestSignatureSecret = 'readiness-only-test-fixture'
 let testDirectory
 let serverProcess
+let shippingServer
 let apiUrl
+let shippingBaseUrl
 let serverOutput = ''
 let sharedAdminCookie
 let sharedCustomerCookie
+const shipmentRequestCounts = new Map()
+const shippingRateBodies = []
+const shipmentBodies = []
+
+test('fallback shipping rates retain fixed services and complimentary standard threshold', () => {
+  const belowThreshold = getFallbackShippingRates(7999999)
+  assert.deepEqual(belowThreshold.map(({ id, price }) => [id, price]), [
+    ['standard', 240000],
+    ['express', 400000],
+  ])
+  const atThreshold = getFallbackShippingRates(8000000)
+  assert.deepEqual(atThreshold.map(({ id, price }) => [id, price]), [
+    ['standard', 0],
+    ['express', 400000],
+  ])
+})
+
+test('shipping configuration and provider failures map to safe frontend messages', async () => {
+  const form = {
+    firstName: 'Readiness',
+    lastName: 'User',
+    email: 'readiness@example.com',
+    phone: '+62 812 3456 7890',
+    address: '',
+    district: 'Menteng',
+    city: 'Jakarta',
+    province: 'DKI Jakarta',
+    postalCode: '12345',
+    country: 'Indonesia',
+  }
+  assert.deepEqual(getCheckoutShippingValidationErrors(form), {
+    address: 'Alamat lengkap wajib diisi minimal 10 karakter.',
+  })
+  const missingConfig = {
+    apiKey: '',
+    baseUrl: '',
+    originCity: '',
+    originDistrict: '',
+    originPostalCode: '',
+    originAddress: '',
+    couriers: 'jne',
+  }
+  assert.deepEqual(getMissingShippingConfigVariables(missingConfig, { allowMissingApiKey: false }), [
+    'SHIPPING_API_KEY',
+    'SHIPPING_BASE_URL',
+    'SHIPPING_ORIGIN_CITY',
+    'SHIPPING_ORIGIN_DISTRICT',
+    'SHIPPING_ORIGIN_POSTAL_CODE',
+    'SHIPPING_ORIGIN_ADDRESS',
+  ])
+  await assert.rejects(
+    getShippingRates({
+      address: { postalCode: '12345' },
+      items: [{ name: 'Test item', value: 1000, quantity: 1, weightGrams: 500, lengthCm: 10, widthCm: 10, heightCm: 10 }],
+      config: missingConfig,
+    }),
+    (error) => error.status === 503 && error.missingFields.includes('SHIPPING_API_KEY'),
+  )
+  await assert.rejects(
+    getShippingRates({
+      address: { postalCode: '12345' },
+      items: [{ name: 'Test item', value: 1000, quantity: 1, weightGrams: 500, lengthCm: 10, widthCm: 10, heightCm: 10 }],
+      config: {
+        apiKey: 'not-a-real-test-credential',
+        baseUrl: 'https://shipping.invalid',
+        originCity: 'Jakarta',
+        originDistrict: 'Menteng',
+        originPostalCode: '12345',
+        originAddress: 'Test street',
+        couriers: 'jne',
+      },
+      fetchImpl: async () => new Response(JSON.stringify({ success: false }), { status: 503 }),
+    }),
+    (error) => error.status === 502 && error.message === 'Penyedia pengiriman gagal memuat tarif.',
+  )
+  const providerFailure = { status: 502, message: 'Penyedia pengiriman gagal memuat tarif.' }
+  assert.equal(getShippingRateErrorMessage({ status: 503 }), 'Pengiriman belum dikonfigurasi. Hubungi admin.')
+  assert.equal(
+    getShippingRateErrorMessage({ status: 400, data: { missingFields: ['address', 'contactEmail'] } }),
+    'Lengkapi: Alamat lengkap, Email.',
+  )
+  assert.equal(getShippingRateErrorMessage(providerFailure), 'Penyedia pengiriman gagal memuat tarif.')
+  assert.notEqual(getShippingRateErrorMessage(providerFailure), 'Complete all contact and delivery details.')
+  assert.equal(getShippingRateErrorMessage(new TypeError('Network error')), 'Tarif tidak bisa dimuat. Coba lagi.')
+})
 
 async function getAvailablePort() {
   const listener = createServer()
@@ -69,6 +167,51 @@ function signMidtransNotification(notification) {
 
 before(async () => {
   testDirectory = await mkdtemp(resolve(tmpdir(), 'aureve-readiness-'))
+  shippingServer = createHttpServer((request, response) => {
+    const chunks = []
+    request.on('data', (chunk) => chunks.push(chunk))
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+      response.setHeader('Content-Type', 'application/json')
+      if (request.url === '/v1/rates/couriers') {
+        shippingRateBodies.push(body)
+        response.end(JSON.stringify({
+          success: true,
+          pricing: [{
+            courier_code: 'jne',
+            courier_service_code: 'reg',
+            price: 240000,
+            courier_name: 'JNE',
+            courier_service_name: 'Regular',
+            duration: '2-3 days',
+          }],
+        }))
+        return
+      }
+      if (request.url === '/v1/orders') {
+        shipmentBodies.push(body)
+        const referenceId = body.reference_id
+        shipmentRequestCounts.set(referenceId, (shipmentRequestCounts.get(referenceId) || 0) + 1)
+        if (referenceId.includes('SHIP-FAIL')) {
+          response.statusCode = 502
+          response.end(JSON.stringify({ success: false }))
+          return
+        }
+        response.end(JSON.stringify({
+          success: true,
+          courier: { company: 'JNE', waybill_id: `WAYBILL-${referenceId}`, link: 'https://track.biteship.com/' },
+        }))
+        return
+      }
+      response.statusCode = 404
+      response.end(JSON.stringify({ success: false }))
+    })
+  })
+  await new Promise((resolveListen, reject) => {
+    shippingServer.once('error', reject)
+    shippingServer.listen(0, '127.0.0.1', resolveListen)
+  })
+  shippingBaseUrl = `http://127.0.0.1:${shippingServer.address().port}`
   const port = await getAvailablePort()
   apiUrl = `http://127.0.0.1:${port}`
   serverProcess = spawn(process.execPath, ['server/index.js'], {
@@ -80,6 +223,14 @@ before(async () => {
       MIDTRANS_SERVER_KEY: '',
       MIDTRANS_SIGNATURE_SECRET_KEY: midtransTestSignatureSecret,
       MIDTRANS_IS_PRODUCTION: 'false',
+      SHIPPING_PROVIDER: 'biteship',
+      SHIPPING_BASE_URL: shippingBaseUrl,
+      SHIPPING_ORIGIN_CONTACT_NAME: 'Readiness Warehouse',
+      SHIPPING_ORIGIN_CONTACT_PHONE: '+62 812 3456 7890',
+      SHIPPING_ORIGIN_ADDRESS: '1 Warehouse Street',
+      SHIPPING_ORIGIN_CITY: 'Jakarta',
+      SHIPPING_ORIGIN_DISTRICT: 'Menteng',
+      SHIPPING_ORIGIN_POSTAL_CODE: '54321',
       DATABASE_PATH: resolve(testDirectory, 'app.sqlite'),
       API_PORT: String(port),
     },
@@ -88,6 +239,11 @@ before(async () => {
   serverProcess.stdout.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
   serverProcess.stderr.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
   await waitForApi()
+  const database = new Database(resolve(testDirectory, 'app.sqlite'))
+  database.prepare(`
+    UPDATE products SET weight_grams = 1000, length_cm = 30, width_cm = 20, height_cm = 10
+  `).run()
+  database.close()
 })
 
 after(async () => {
@@ -98,6 +254,7 @@ after(async () => {
       delay(3000),
     ])
   }
+  if (shippingServer) await new Promise((resolveClose) => shippingServer.close(resolveClose))
   if (testDirectory) await rm(testDirectory, { recursive: true, force: true })
 })
 
@@ -221,9 +378,55 @@ test('email verification, password reset, admin audit log, and database backup w
       postalCode: '12345',
       country: 'Indonesia',
     },
-    shippingMethod: 'standard',
+    shippingRateId: 'jne:reg',
+    shippingRatePrice: 240000,
+    shippingPrice: 0,
     paymentMethod: 'sandbox',
   }
+  const shippingRates = await request('/api/shipping/rates', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: checkoutBody.items, address: checkoutBody.address }),
+  })
+  assert.equal(shippingRates.response.status, 200)
+  assert.ok(shippingRates.body.rates.some((rate) => rate.id === 'jne:reg' && rate.price === 0))
+  const rateRequestBody = shippingRateBodies.at(-1)
+  assert.equal(rateRequestBody.origin_postal_code, 54321)
+  assert.equal(rateRequestBody.destination_postal_code, 12345)
+  const missingStreetAddress = await request('/api/shipping/rates', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: checkoutBody.items,
+      address: { ...checkoutBody.address, address: '' },
+    }),
+  })
+  assert.equal(missingStreetAddress.response.status, 400)
+  assert.deepEqual(missingStreetAddress.body.missingFields, ['address'])
+  assert.notEqual(missingStreetAddress.body.error, 'Complete all contact and delivery details.')
+  const missingContactEmailRates = await request('/api/shipping/rates', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: checkoutBody.items,
+      address: { ...checkoutBody.address, email: '' },
+    }),
+  })
+  assert.equal(missingContactEmailRates.response.status, 400)
+  assert.deepEqual(missingContactEmailRates.body.missingFields, ['contactEmail'])
+  const checkoutMissingStreetAddress = await request('/api/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000008' },
+    body: JSON.stringify({ ...checkoutBody, address: { ...checkoutBody.address, address: '' } }),
+  })
+  assert.equal(checkoutMissingStreetAddress.response.status, 400)
+  assert.deepEqual(checkoutMissingStreetAddress.body.missingFields, ['address'])
+  const changedShippingRate = await request('/api/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000007' },
+    body: JSON.stringify({ ...checkoutBody, shippingRatePrice: 239999 }),
+  })
+  assert.equal(changedShippingRate.response.status, 409)
   const unavailableMidtrans = await request('/api/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000005' },
@@ -236,12 +439,21 @@ test('email verification, password reset, admin audit log, and database backup w
     body: JSON.stringify(checkoutBody),
   })
   assert.equal(missingIdempotencyKey.response.status, 400)
+  const missingAddressFields = await request('/api/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000006' },
+    body: JSON.stringify({ ...checkoutBody, address: { ...checkoutBody.address, district: '', province: '' } }),
+  })
+  assert.equal(missingAddressFields.response.status, 400)
+  assert.equal(missingAddressFields.body.error, 'Complete all contact and delivery details.')
+  assert.deepEqual(missingAddressFields.body.missingFields, ['district', 'province'])
   const invalidPostalCode = await request('/api/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': '00000000-0000-4000-8000-000000000004' },
     body: JSON.stringify({ ...checkoutBody, address: { ...checkoutBody.address, postalCode: '1234' } }),
   })
   assert.equal(invalidPostalCode.response.status, 400)
+  assert.deepEqual(invalidPostalCode.body.missingFields, ['postalCode'])
   const checkout = await request('/api/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': firstCheckoutKey },
@@ -295,12 +507,45 @@ test('email verification, password reset, admin audit log, and database backup w
   })
   assert.equal(customerLogin.response.status, 200)
   const customerCookie = customerLogin.response.headers.get('set-cookie').split(';')[0]
+  const anonymousFavorites = await request('/api/favorites')
+  assert.equal(anonymousFavorites.response.status, 401)
+  const anonymousFavoriteAdd = await request('/api/favorites/1', { method: 'POST' })
+  assert.equal(anonymousFavoriteAdd.response.status, 401)
+  const initialFavorites = await request('/api/favorites', { headers: { Cookie: customerCookie } })
+  assert.equal(initialFavorites.response.status, 200)
+  assert.deepEqual(initialFavorites.body.productIds, [])
+  const missingFavoriteProduct = await request('/api/favorites/99999999', {
+    method: 'POST',
+    headers: { Cookie: customerCookie },
+  })
+  assert.equal(missingFavoriteProduct.response.status, 404)
+  const addFavorite = await request('/api/favorites/1', {
+    method: 'POST',
+    headers: { Cookie: customerCookie },
+  })
+  assert.equal(addFavorite.response.status, 200)
+  const addFavoriteAgain = await request('/api/favorites/1', {
+    method: 'POST',
+    headers: { Cookie: customerCookie },
+  })
+  assert.equal(addFavoriteAgain.response.status, 200)
+  const savedFavorites = await request('/api/favorites', { headers: { Cookie: customerCookie } })
+  assert.deepEqual(savedFavorites.body.productIds, [1])
+  const deleteFavorite = await request('/api/favorites/1', {
+    method: 'DELETE',
+    headers: { Cookie: customerCookie },
+  })
+  assert.equal(deleteFavorite.response.status, 200)
+  const deletedFavorites = await request('/api/favorites', { headers: { Cookie: customerCookie } })
+  assert.deepEqual(deletedFavorites.body.productIds, [])
   const shipmentCheckout = await request('/api/checkout', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: customerCookie, 'Idempotency-Key': '00000000-0000-4000-8000-000000000003' },
-    body: JSON.stringify({ ...checkoutBody, items: [{ id: 1, size: 'S', quantity: 1 }] }),
+    body: JSON.stringify({ ...checkoutBody, items: [{ id: 1, size: 'S', quantity: 1 }], shippingPrice: 240000 }),
   })
   assert.equal(shipmentCheckout.response.status, 201)
+  assert.equal(shipmentCheckout.body.order.shipping, 240000)
+  assert.equal(shipmentCheckout.body.order.total, shipmentCheckout.body.order.subtotal + shipmentCheckout.body.order.shipping)
   const shipmentAdminOrders = await request('/api/admin/orders', { headers: { Cookie: adminCookie } })
   const shipmentOrder = shipmentAdminOrders.body.orders.find((order) => order.orderNumber === shipmentCheckout.body.order.orderNumber)
   const markPacked = await request(`/api/admin/orders/${shipmentOrder.id}`, {
@@ -378,6 +623,7 @@ test('email verification, password reset, admin audit log, and database backup w
 
 test('Midtrans webhook verifies notifications and applies stock changes once', async () => {
   const database = new Database(resolve(testDirectory, 'app.sqlite'))
+  const orderStatusToken = createHash('sha256').update(String(Date.now())).update('readiness-order-status').digest('hex')
   const stockBefore = database.prepare(`
     SELECT quantity FROM product_inventory WHERE product_id = 1 AND size = 'S'
   `).get().quantity
@@ -385,13 +631,13 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
   database.transaction(() => {
     database.prepare(`
       UPDATE product_inventory SET quantity = ? WHERE product_id = 1 AND size = 'S'
-    `).run(stockBefore + 2)
+    `).run(stockBefore + 3)
     const insertOrder = database.prepare(`
       INSERT INTO orders (
-        order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
+        order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address, shipping_rate_id,
         payment_method, payment_status, midtrans_order_id, midtrans_gross_amount,
-        reservation_expires_at, customer_email, currency_code
-      ) VALUES (?, NULL, ?, ?, ?, 'standard', ?, 'midtrans', 'pending', ?, ?, ?, ?, 'IDR')
+        order_status_token_hash, reservation_expires_at, customer_email, currency_code
+      ) VALUES (?, NULL, ?, ?, ?, 'carrier', ?, 'jne:reg', 'midtrans', 'pending', ?, ?, ?, ?, ?, 'IDR')
     `)
     const insertItem = database.prepare(`
       INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
@@ -400,15 +646,26 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
     const reserveStock = database.prepare(`
       UPDATE product_inventory SET quantity = quantity - 1 WHERE product_id = 1 AND size = 'S'
     `)
-    for (const orderId of ['AUR-MIDTRANS-PAID', 'AUR-MIDTRANS-FAILED']) {
+    for (const orderId of ['AUR-MIDTRANS-PAID', 'AUR-MIDTRANS-FAILED', 'AUR-MIDTRANS-SHIP-FAIL']) {
       insertOrder.run(
         orderId,
         6720000,
         240000,
         paymentTotal,
-        JSON.stringify({ name: 'Webhook Test', email: 'webhook@example.com' }),
+        JSON.stringify({
+          name: 'Webhook Test',
+          email: 'webhook@example.com',
+          phone: '+62 812 3456 7890',
+          address: '1 Example Street',
+          district: 'Menteng',
+          city: 'Jakarta',
+          province: 'DKI Jakarta',
+          postalCode: '12345',
+          country: 'Indonesia',
+        }),
         orderId,
         paymentTotal,
+        orderId === 'AUR-MIDTRANS-PAID' ? createHash('sha256').update(orderStatusToken).digest('hex') : null,
         Date.now() + 45 * 60 * 1000,
         'webhook@example.com',
       )
@@ -451,6 +708,25 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
     })
     assert.equal(paidWebhook.response.status, 200)
   }
+  assert.equal(shipmentRequestCounts.get('AUR-MIDTRANS-PAID'), 1)
+  const paidShipmentBody = shipmentBodies.find((body) => body.reference_id === 'AUR-MIDTRANS-PAID')
+  assert.equal(paidShipmentBody.origin_address, '1 Warehouse Street, Menteng, Jakarta')
+  assert.equal(paidShipmentBody.origin_postal_code, 54321)
+  assert.equal(paidShipmentBody.destination_address, '1 Example Street, Menteng, Jakarta, DKI Jakarta')
+  assert.equal(paidShipmentBody.destination_postal_code, 12345)
+
+  const failedShipmentNotification = signMidtransNotification({
+    order_id: 'AUR-MIDTRANS-SHIP-FAIL',
+    status_code: '200',
+    gross_amount: `${paymentTotal}.00`,
+    transaction_status: 'settlement',
+  })
+  const failedShipmentWebhook = await request('/api/payments/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(failedShipmentNotification),
+  })
+  assert.equal(failedShipmentWebhook.response.status, 200)
 
   const failedNotification = signMidtransNotification({
     order_id: 'AUR-MIDTRANS-FAILED',
@@ -474,10 +750,27 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
   `).all()
   const paidOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-PAID')
   const failedOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-FAILED')
+  const shipmentFailureOrder = paymentOrders.find((order) => order.orderNumber === 'AUR-MIDTRANS-SHIP-FAIL')
   assert.equal(paidOrder.paymentStatus, 'paid')
   assert.equal(paidOrder.fulfillmentStatus, 'processing')
   assert.equal(failedOrder.paymentStatus, 'failed')
   assert.equal(failedOrder.fulfillmentStatus, 'cancelled')
+  assert.equal(shipmentFailureOrder.paymentStatus, 'paid')
+  assert.equal(shipmentRequestCounts.get('AUR-MIDTRANS-SHIP-FAIL'), 1)
+  const orderStatus = await request('/api/order-status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: orderStatusToken }),
+  })
+  assert.equal(orderStatus.response.status, 200)
+  assert.equal(orderStatus.body.order.paymentStatus, 'paid')
+  assert.equal(orderStatus.body.order.orderNumber, 'AUR-MIDTRANS-PAID')
+  const missingOrderStatus = await request('/api/order-status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'f'.repeat(64) }),
+  })
+  assert.equal(missingOrderStatus.response.status, 404)
   assert.equal(checkedDatabase.prepare(`
     SELECT quantity FROM product_inventory WHERE product_id = 1 AND size = 'S'
   `).get().quantity, stockBefore + 1)
@@ -512,7 +805,9 @@ test('expired unpaid orders are cancelled and stock is restored once', async () 
         postalCode: '12345',
         country: 'Indonesia',
       },
-      shippingMethod: 'standard',
+      shippingRateId: 'jne:reg',
+      shippingRatePrice: 240000,
+      shippingPrice: 0,
       paymentMethod: 'sandbox',
     }),
   })
