@@ -1319,14 +1319,72 @@ app.get('/api/settings/contact', (_request, response) => {
 })
 
 app.get('/api/admin/audit-logs', requireAdmin, (request, response) => {
-  const requestedLimit = Number(request.query.limit || 50)
-  const limit = Number.isInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50
-  const logs = database.prepare(`
+  const rawLimit = request.query.limit
+  const limit = rawLimit === undefined
+    ? 30
+    : typeof rawLimit === 'string' && /^[1-9]\d*$/.test(rawLimit)
+      ? Number(rawLimit)
+      : Number.NaN
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return response.status(400).json({ error: 'Limit must be an integer between 1 and 100.' })
+  }
+
+  const rawBefore = request.query.before
+  let before = null
+  if (rawBefore !== undefined) {
+    if (typeof rawBefore !== 'string' || !/^[1-9]\d*$/.test(rawBefore)) {
+      return response.status(400).json({ error: 'Before must be a positive integer.' })
+    }
+    before = Number(rawBefore)
+    if (!Number.isSafeInteger(before)) {
+      return response.status(400).json({ error: 'Before must be a positive integer.' })
+    }
+  }
+
+  const pageRows = database.prepare(`
     SELECT id, actor_email AS actorEmail, action, entity_type AS entityType, entity_id AS entityId,
       details, created_at AS createdAt
-    FROM admin_audit_logs ORDER BY id DESC LIMIT ?
-  `).all(limit).map((log) => ({ ...log, details: JSON.parse(log.details) }))
-  response.json({ logs })
+    FROM admin_audit_logs
+    ${before === null ? '' : 'WHERE id < ?'}
+    ORDER BY id DESC LIMIT ?
+  `).all(...(before === null ? [limit + 1] : [before, limit + 1]))
+  const hasMore = pageRows.length > limit
+  const pageRowsToReturn = pageRows.slice(0, limit)
+  // Supplemental events can predate the page, so keep the cursor at the page boundary.
+  const nextCursor = pageRowsToReturn.length
+    ? pageRowsToReturn[pageRowsToReturn.length - 1].id
+    : null
+  const orderIds = [...new Set(pageRowsToReturn
+    .filter((log) => log.entityType === 'order' && log.entityId)
+    .map((log) => log.entityId))]
+
+  let supplementalRows = []
+  let supplementalTruncated = false
+  if (orderIds.length > 0) {
+    const orderPlaceholders = orderIds.map(() => '?').join(', ')
+    const pageOrderIds = pageRowsToReturn
+      .filter((log) => log.entityType === 'order')
+      .map((log) => log.id)
+    const pagePlaceholders = pageOrderIds.map(() => '?').join(', ')
+    const supplementalQuery = database.prepare(`
+      SELECT id, actor_email AS actorEmail, action, entity_type AS entityType, entity_id AS entityId,
+        details, created_at AS createdAt
+      FROM admin_audit_logs
+      WHERE entity_type = 'order'
+        AND entity_id IN (${orderPlaceholders})
+        AND id NOT IN (${pagePlaceholders})
+      ORDER BY id DESC
+      LIMIT 201
+    `)
+    const additionalRows = supplementalQuery.all(...orderIds, ...pageOrderIds)
+    supplementalTruncated = additionalRows.length > 200
+    supplementalRows = additionalRows.slice(0, 200)
+  }
+
+  const logs = [...pageRowsToReturn, ...supplementalRows]
+    .sort((left, right) => right.id - left.id)
+    .map((log) => ({ ...log, details: JSON.parse(log.details) }))
+  response.json({ logs, nextCursor, hasMore, supplementalTruncated })
 })
 
 app.patch('/api/admin/settings/contact', requireAdmin, (request, response) => {

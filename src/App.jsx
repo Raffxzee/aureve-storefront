@@ -4,8 +4,15 @@ import {
   checkoutShippingFieldMessages,
   getCheckoutShippingValidationErrors,
   getShippingFieldLabel,
-  getShippingRateErrorMessage,
 } from './shippingErrors.js'
+import {
+  CUSTOMER_STATUS_COLORS,
+  formatCustomerPaymentStatus,
+  formatCustomerStatusTime,
+  getCustomerStatusSteps,
+  getRemainingForFreeShipping,
+  mapCheckoutError,
+} from './customerStatus.js'
 import {
   AlertTriangle,
   ArrowRight,
@@ -48,6 +55,41 @@ import {
 } from './auditFormat.js'
 
 const SHOW_WISHLIST = true
+const FREE_SHIPPING_THRESHOLD = 8000000
+const GUEST_ORDER_CONTACT_KEY = 'aureve_guest_order_contact'
+const ORDER_CONFIRMATION_KEY = 'aureve_order_confirmation'
+
+function readGuestOrderContact() {
+  const storedValue = window.sessionStorage.getItem(GUEST_ORDER_CONTACT_KEY)
+  if (!storedValue) return null
+  try {
+    const contact = JSON.parse(storedValue)
+    if (typeof contact?.email !== 'string' || typeof contact?.name !== 'string') return null
+    return { email: contact.email, name: contact.name }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    window.sessionStorage.removeItem(GUEST_ORDER_CONTACT_KEY)
+    return null
+  }
+}
+
+function readOrderConfirmation() {
+  const storedValue = window.sessionStorage.getItem(ORDER_CONFIRMATION_KEY)
+  if (!storedValue) return null
+  try {
+    const confirmation = JSON.parse(storedValue)
+    if (
+      typeof confirmation?.orderNumber !== 'string'
+      || !Array.isArray(confirmation?.items)
+      || !Number.isFinite(confirmation?.total)
+    ) return null
+    return confirmation
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    window.sessionStorage.removeItem(ORDER_CONFIRMATION_KEY)
+    return null
+  }
+}
 
 const initialProductCatalog = [
   {
@@ -368,9 +410,9 @@ function AuditHistory({ orders, onViewOrder }) {
   const [auditLogs, setAuditLogs] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [requestLimit, setRequestLimit] = useState(30)
+  const [nextCursor, setNextCursor] = useState(null)
   const [hasMore, setHasMore] = useState(false)
-  const [visibleGroupCount, setVisibleGroupCount] = useState(10)
+  const [supplementalHistoryTruncated, setSupplementalHistoryTruncated] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -379,28 +421,56 @@ function AuditHistory({ orders, onViewOrder }) {
   const [quickFilter, setQuickFilter] = useState('')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [expandedOverrides, setExpandedOverrides] = useState({})
+  const auditRequestIdRef = useRef(0)
 
-  const loadAuditLogs = useCallback(async (limit = 30) => {
+  const loadAuditLogs = useCallback(async (before = null, append = false) => {
+    const requestId = auditRequestIdRef.current + 1
+    auditRequestIdRef.current = requestId
     setLoading(true)
     setError('')
+    if (!append) {
+      setNextCursor(null)
+      setHasMore(false)
+      setSupplementalHistoryTruncated(false)
+    }
     try {
-      const { logs } = await requestJSON(`/api/admin/audit-logs?limit=${limit}`)
+      const params = new URLSearchParams({ limit: '30' })
+      if (before !== null) params.set('before', String(before))
+      const result = await requestJSON(`/api/admin/audit-logs?${params}`)
+      const { logs } = result
       if (!Array.isArray(logs)) throw new Error('Server returned an invalid activity response.')
-      setAuditLogs(logs)
-      setRequestLimit(limit)
-      setHasMore(logs.length === limit && limit < 100)
+      if (logs.some((log) => !Number.isSafeInteger(Number(log?.id)) || Number(log.id) < 1)) {
+        throw new Error('Server returned an invalid activity log.')
+      }
+      const responseHasMore = Boolean(result.hasMore)
+      const responseCursor = result.nextCursor == null ? null : Number(result.nextCursor)
+      if (responseHasMore && (!Number.isSafeInteger(responseCursor) || responseCursor < 1)) {
+        throw new Error('Server returned an invalid activity cursor.')
+      }
+      if (requestId !== auditRequestIdRef.current) return false
+      setAuditLogs((current) => {
+        const mergedLogs = append ? [...current, ...logs] : logs
+        const logsById = new Map()
+        mergedLogs.forEach((log) => logsById.set(String(log.id), log))
+        return [...logsById.values()]
+      })
+      setNextCursor(responseCursor)
+      setHasMore(responseHasMore)
+      setSupplementalHistoryTruncated((current) => (
+        append ? current || Boolean(result.supplementalTruncated) : Boolean(result.supplementalTruncated)
+      ))
       return true
     } catch (requestError) {
-      setError(requestError.message)
+      if (requestId === auditRequestIdRef.current) setError(requestError.message)
       return false
     } finally {
-      setLoading(false)
+      if (requestId === auditRequestIdRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    void loadAuditLogs(30)
-  }, [loadAuditLogs])
+    void loadAuditLogs()
+  }, [loadAuditLogs, categoryFilter, query, dateFrom, dateTo, issuesOnly, quickFilter])
 
   const allGroups = groupAuditLogsByOrder(auditLogs)
   const filteredGroups = allGroups.flatMap((group) => {
@@ -450,7 +520,6 @@ function AuditHistory({ orders, onViewOrder }) {
     .filter(Boolean))
   const attentionCount = auditLogs.filter((log) => formatAuditAction(log.action).tone === 'danger').length
   const emailFailureCount = auditLogs.filter((log) => failedEmailActions.has(log.action)).length
-  const displayedGroups = filteredGroups.slice(0, visibleGroupCount)
 
   const resetFilters = () => {
     setCategoryFilter('all')
@@ -459,7 +528,6 @@ function AuditHistory({ orders, onViewOrder }) {
     setDateTo('')
     setIssuesOnly(false)
     setQuickFilter('')
-    setVisibleGroupCount(10)
   }
 
   const applyQuickFilter = (filter) => {
@@ -482,17 +550,11 @@ function AuditHistory({ orders, onViewOrder }) {
     } else if (filter === 'emailFailures') {
       setCategoryFilter('shipping')
     }
-    setVisibleGroupCount(10)
   }
 
   const loadMore = async () => {
-    if (visibleGroupCount < filteredGroups.length) {
-      setVisibleGroupCount((count) => count + 10)
-      return
-    }
-    if (!hasMore || loading) return
-    const nextLimit = Math.min(requestLimit + 30, 100)
-    if (await loadAuditLogs(nextLimit)) setVisibleGroupCount((count) => count + 10)
+    if (!hasMore || loading || nextCursor === null) return
+    await loadAuditLogs(nextCursor, true)
   }
 
   const activeChips = [
@@ -513,27 +575,25 @@ function AuditHistory({ orders, onViewOrder }) {
           setCategoryFilter('all')
         }
         if (quickFilter === 'emailFailures') setCategoryFilter('all')
-        setVisibleGroupCount(10)
       },
     }] : []),
     ...(categoryFilter !== 'all' && !quickFilter ? [{
       id: 'category',
       label: `Kelompok: ${auditCategories.find(({ id }) => id === categoryFilter)?.label || categoryFilter}`,
-      clear: () => { setCategoryFilter('all'); setVisibleGroupCount(10); },
+      clear: () => { setCategoryFilter('all'); },
     }] : []),
-    ...(query ? [{ id: 'query', label: `Cari: ${query}`, clear: () => { setQuery(''); setVisibleGroupCount(10); } }] : []),
-    ...(dateFrom && quickFilter === '' ? [{ id: 'dateFrom', label: `Dari: ${dateFrom}`, clear: () => { setDateFrom(''); setVisibleGroupCount(10); } }] : []),
-    ...(dateTo && quickFilter === '' ? [{ id: 'dateTo', label: `Sampai: ${dateTo}`, clear: () => { setDateTo(''); setVisibleGroupCount(10); } }] : []),
+    ...(query ? [{ id: 'query', label: `Cari: ${query}`, clear: () => { setQuery(''); } }] : []),
+    ...(dateFrom && quickFilter === '' ? [{ id: 'dateFrom', label: `Dari: ${dateFrom}`, clear: () => { setDateFrom(''); } }] : []),
+    ...(dateTo && quickFilter === '' ? [{ id: 'dateTo', label: `Sampai: ${dateTo}`, clear: () => { setDateTo(''); } }] : []),
     ...(issuesOnly && quickFilter !== 'issues' ? [{
       id: 'issuesOnly',
       label: 'Hanya masalah',
-      clear: () => { setIssuesOnly(false); setVisibleGroupCount(10); },
+      clear: () => { setIssuesOnly(false); },
     }] : []),
   ]
 
   const refreshAudit = async () => {
-    setVisibleGroupCount(10)
-    await loadAuditLogs(30)
+    await loadAuditLogs()
   }
 
   return (
@@ -597,7 +657,7 @@ function AuditHistory({ orders, onViewOrder }) {
                   type="button"
                   aria-pressed={categoryFilter === id}
                   className={`border px-2.5 py-2 text-[10px] tracking-wide focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#686864] ${categoryFilter === id ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white text-[#686864]'}`}
-                  onClick={() => { setCategoryFilter(id); setQuickFilter(''); setVisibleGroupCount(10); }}
+                  onClick={() => { setCategoryFilter(id); setQuickFilter(''); }}
                 >
                   {label}
                 </button>
@@ -611,7 +671,7 @@ function AuditHistory({ orders, onViewOrder }) {
               <input
                 type="search"
                 value={query}
-                onChange={(event) => { setQuery(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }}
+                onChange={(event) => { setQuery(event.target.value); setQuickFilter(''); }}
                 placeholder="Nomor order, nama, atau resi"
                 className="min-w-0 flex-1 bg-transparent py-2.5 text-sm outline-none"
               />
@@ -619,14 +679,14 @@ function AuditHistory({ orders, onViewOrder }) {
           </label>
           <label className="block">
             <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Dari tanggal</span>
-            <input type="date" value={dateFrom} onChange={(event) => { setDateFrom(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
+            <input type="date" value={dateFrom} onChange={(event) => { setDateFrom(event.target.value); setQuickFilter(''); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
           </label>
           <label className="block">
             <span className="mb-2 block text-[10px] uppercase tracking-[0.16em] text-[#8A8A86]">Sampai tanggal</span>
-            <input type="date" value={dateTo} onChange={(event) => { setDateTo(event.target.value); setQuickFilter(''); setVisibleGroupCount(10); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
+            <input type="date" value={dateTo} onChange={(event) => { setDateTo(event.target.value); setQuickFilter(''); }} className="w-full border border-[#D8D8D4] bg-white px-2 py-2.5 text-sm" />
           </label>
           <label className="flex items-center gap-2 border border-[#D8D8D4] bg-white px-3 py-2.5 text-xs text-[#686864] md:justify-center">
-            <input type="checkbox" checked={issuesOnly} onChange={(event) => { setIssuesOnly(event.target.checked); setQuickFilter(''); setVisibleGroupCount(10); }} className="accent-[#686864]" />
+            <input type="checkbox" checked={issuesOnly} onChange={(event) => { setIssuesOnly(event.target.checked); setQuickFilter(''); }} className="accent-[#686864]" />
             Hanya masalah
           </label>
         </div>
@@ -653,10 +713,16 @@ function AuditHistory({ orders, onViewOrder }) {
       {error && (
         <div role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-3 border border-[#8A4038]/35 bg-white px-4 py-3 text-sm text-[#8A4038]">
           <span>Riwayat aktivitas belum dapat dimuat. {error}</span>
-          <button type="button" disabled={loading} className="border border-[#D8D8D4] px-3 py-2 text-[10px] uppercase tracking-[0.14em] disabled:opacity-50" onClick={() => loadAuditLogs(requestLimit)}>
+          <button type="button" disabled={loading} className="border border-[#D8D8D4] px-3 py-2 text-[10px] uppercase tracking-[0.14em] disabled:opacity-50" onClick={() => loadAuditLogs()}>
             Coba lagi
           </button>
         </div>
+      )}
+
+      {supplementalHistoryTruncated && (
+        <p role="status" className="mb-4 border border-[#D8D8D4] bg-white px-4 py-3 text-xs text-[#686864]">
+          Sebagian riwayat order terpotong karena batas pemuatan event tambahan.
+        </p>
       )}
 
       {loading && auditLogs.length === 0 ? (
@@ -678,7 +744,7 @@ function AuditHistory({ orders, onViewOrder }) {
         </p>
       ) : (
         <div className="space-y-4">
-          {displayedGroups.map((group) => {
+          {filteredGroups.map((group) => {
             const order = orders.find((item) => (
               String(item.id) === String(group.orderId) || item.orderNumber === group.orderNumber
             ))
@@ -780,7 +846,7 @@ function AuditHistory({ orders, onViewOrder }) {
       {loading && auditLogs.length > 0 && (
         <p role="status" className="mt-3 text-xs text-[#686864]">Memuat aktivitas tambahan…</p>
       )}
-      {(visibleGroupCount < filteredGroups.length || hasMore) && (
+      {hasMore && (
         <div className="mt-6 text-center">
           <button
             type="button"
@@ -811,6 +877,7 @@ function getCheckoutAddress(form) {
 }
 
 function App() {
+  const reduceMotion = useReducedMotion()
   const [currentView, setCurrentViewState] = useState(() => {
     if (window.location.pathname === '/admin') return 'admin'
     const requestedView = new URLSearchParams(window.location.search).get('view')
@@ -844,6 +911,8 @@ function App() {
   const [selectedImageIndex, setSelectedImageIndex] = useState(0)
   const [showSuccess, setShowSuccess] = useState(false)
   const [openAccordion, setOpenAccordion] = useState('composition')
+  const [sizeGuideOpen, setSizeGuideOpen] = useState(false)
+  const [checkoutSummaryOpen, setCheckoutSummaryOpen] = useState(false)
   const [user, setUser] = useState(null)
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ name: '', email: '', password: '', confirmPassword: '' })
@@ -868,6 +937,11 @@ function App() {
   const [paymentOrderStatusError, setPaymentOrderStatusError] = useState('')
   const [orderNumber, setOrderNumber] = useState('')
   const [completedOrder, setCompletedOrder] = useState(null)
+  const [orderConfirmation, setOrderConfirmation] = useState(() => readOrderConfirmation())
+  const [guestOrderContact, setGuestOrderContact] = useState(() => readGuestOrderContact())
+  const [guestAccountOfferDismissed, setGuestAccountOfferDismissed] = useState(false)
+  const [copiedCustomerTrackingId, setCopiedCustomerTrackingId] = useState('')
+  const [customerTrackingCopyError, setCustomerTrackingCopyError] = useState('')
   const [customerOrders, setCustomerOrders] = useState([])
   const [orderHistoryLoading, setOrderHistoryLoading] = useState(false)
   const [orderHistoryError, setOrderHistoryError] = useState('')
@@ -957,7 +1031,7 @@ function App() {
       })
       setPaymentOrderStatus(order)
     } catch (requestError) {
-      setPaymentOrderStatusError(requestError.message)
+      setPaymentOrderStatusError(mapCheckoutError(requestError))
     } finally {
       setPaymentOrderStatusLoading(false)
     }
@@ -1079,7 +1153,7 @@ function App() {
         }
       })
       .catch((requestError) => {
-        if (!cancelled) setOrderHistoryError(requestError.message)
+        if (!cancelled) setOrderHistoryError(mapCheckoutError(requestError))
       })
       .finally(() => {
         if (!cancelled) setOrderHistoryLoading(false)
@@ -1135,7 +1209,7 @@ function App() {
     if (ratesRateLimitBlockedRef.current && !manualReload) {
       setShippingRatesLoading(false)
       setShippingRatesDebouncing(false)
-      setShippingRatesError('Terlalu banyak permintaan tarif. Tunggu beberapa menit, lalu klik Muat ulang tarif.')
+      setShippingRatesError(mapCheckoutError({ status: 429 }))
       return
     }
     if (!manualReload && requestKey === lastRatesRequestKeyRef.current) {
@@ -1166,7 +1240,7 @@ function App() {
         })
         if (cancelled) return
         if (!Array.isArray(rates) || rates.length === 0) {
-          setShippingRatesError('No delivery services are available for this address. Update your address or try again later.')
+          setShippingRatesError('Layanan pengiriman belum tersedia untuk alamat ini. Periksa alamat atau coba kembali nanti.')
           return
         }
         ratesRateLimitBlockedRef.current = false
@@ -1177,13 +1251,13 @@ function App() {
         if (cancelled) return
         if (requestError.status === 429) {
           ratesRateLimitBlockedRef.current = true
-          setShippingRatesError('Terlalu banyak permintaan tarif. Tunggu beberapa menit, lalu klik Muat ulang tarif.')
+          setShippingRatesError(mapCheckoutError(requestError))
           return
         }
         if (requestError.status === 400 && Array.isArray(requestError.data?.missingFields)) {
           setCheckoutMissingFields(requestError.data.missingFields)
         }
-        setShippingRatesError(getShippingRateErrorMessage(requestError))
+        setShippingRatesError(mapCheckoutError(requestError))
       } finally {
         if (!cancelled) setShippingRatesLoading(false)
       }
@@ -1291,7 +1365,8 @@ function App() {
   const openProduct = (product) => {
     setSelectedProductId(product.id)
     setSelectedImageIndex(0)
-    setSelectedSize(product.sizes[0] || '')
+    setSelectedSize(product.sizes.find((size) => (product.stockBySize?.[size] ?? 0) > 0) || '')
+    setSizeGuideOpen(false)
     setError('')
     setCurrentView('pdp')
   }
@@ -1304,6 +1379,33 @@ function App() {
     : undefined
   const shipping = selectedShippingRate?.price ?? 0
   const total = subtotal + shipping
+  const remainingForFreeShipping = getRemainingForFreeShipping(subtotal, FREE_SHIPPING_THRESHOLD)
+  const cheapestShippingRate = shippingRates.reduce((cheapest, rate) => (
+    !cheapest || rate.price < cheapest.price ? rate : cheapest
+  ), null)
+  const categorySizeOptions = [...new Set(productCatalog
+    .filter((product) => product.category === selectedProduct.category)
+    .flatMap((product) => product.sizes))]
+    .sort((first, second) => {
+      if (first === 'One Size') return 1
+      if (second === 'One Size') return -1
+      return sizeOptions.indexOf(first) - sizeOptions.indexOf(second)
+    })
+  const selectedSizeStock = selectedProduct.stockBySize?.[selectedSize] ?? 0
+  const canAddSelectedSize = Boolean(
+    selectedSize && selectedProduct.sizes.includes(selectedSize) && selectedSizeStock > 0,
+  )
+  const addToBagReason = !selectedProduct.sizes.some((size) => (selectedProduct.stockBySize?.[size] ?? 0) > 0)
+    ? 'Semua ukuran sedang habis.'
+    : !selectedSize
+      ? 'Pilih ukuran terlebih dahulu.'
+      : selectedSizeStock <= 0
+        ? 'Ukuran ini sedang habis.'
+        : ''
+  const summaryItems = showSuccess ? completedOrder?.items || [] : bag
+  const summarySubtotal = showSuccess ? completedOrder?.subtotal || 0 : subtotal
+  const summaryShipping = showSuccess ? completedOrder?.shipping || 0 : selectedShippingRate?.price ?? null
+  const summaryTotal = showSuccess ? completedOrder?.total || 0 : total
 
   const updateCheckoutField = (field, value) => {
     setCheckoutForm((form) => form[field] === value ? form : { ...form, [field]: value })
@@ -1418,6 +1520,10 @@ function App() {
         setAuthNotice(result.message)
         setAuthForm((form) => ({ ...form, password: '', confirmPassword: '' }))
         setAuthMode('login')
+        if (authForm.email.trim().toLowerCase() === guestOrderContact?.email.toLowerCase()) {
+          window.sessionStorage.removeItem(GUEST_ORDER_CONTACT_KEY)
+          setGuestOrderContact(null)
+        }
         return
       }
       setUser(result.user)
@@ -1459,6 +1565,57 @@ function App() {
     setWishlist([])
     setWishlistError('')
     setAuthOpen(false)
+  }
+
+  const rememberGuestOrderContact = (form) => {
+    if (user) return
+    const contact = {
+      name: `${form.firstName} ${form.lastName}`.trim(),
+      email: form.email.trim(),
+    }
+    setGuestOrderContact(contact)
+    setGuestAccountOfferDismissed(false)
+    try {
+      window.sessionStorage.setItem(GUEST_ORDER_CONTACT_KEY, JSON.stringify(contact))
+    } catch {
+      console.warn('Guest account details could not be saved for this browser session.')
+    }
+  }
+
+  const dismissGuestAccountOffer = () => {
+    window.sessionStorage.removeItem(GUEST_ORDER_CONTACT_KEY)
+    setGuestOrderContact(null)
+    setGuestAccountOfferDismissed(true)
+  }
+
+  const openGuestAccountRegistration = () => {
+    if (!guestOrderContact) return
+    setAuthMode('register')
+    setAuthError('')
+    setAuthNotice('')
+    setAuthForm((form) => ({
+      ...form,
+      name: guestOrderContact.name,
+      email: guestOrderContact.email,
+      password: '',
+      confirmPassword: '',
+    }))
+    setAuthOpen(true)
+  }
+
+  const copyCustomerTrackingNumber = async (order) => {
+    setCustomerTrackingCopyError('')
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(order.trackingNumber)
+      const orderId = String(order.id)
+      setCopiedCustomerTrackingId(orderId)
+      window.setTimeout(() => {
+        setCopiedCustomerTrackingId((current) => current === orderId ? '' : current)
+      }, 1800)
+    } catch {
+      setCustomerTrackingCopyError(String(order.id))
+    }
   }
 
   const addProductToBag = (product, size) => {
@@ -1532,11 +1689,11 @@ function App() {
   const handlePlaceOrder = async () => {
     const synchronizedForm = syncCheckoutFormFromDom()
     if (bag.length === 0) {
-      setCheckoutError('Your bag is empty.')
+      setCheckoutError('Bag Anda masih kosong.')
       return
     }
     if (!selectedShippingRate) {
-      setCheckoutError(shippingRatesError || 'Choose an available delivery service before continuing.')
+      setCheckoutError(shippingRatesError || 'Pilih layanan pengiriman yang tersedia untuk melanjutkan.')
       return
     }
     setCheckoutBusy(true)
@@ -1585,23 +1742,41 @@ function App() {
       const result = await response.json()
       if (!response.ok) {
         if (Array.isArray(result.missingFields)) setCheckoutMissingFields(result.missingFields)
-        throw new Error(result.error || 'Unable to create your order.')
+        throw Object.assign(new Error(result.error || 'Pesanan belum dapat dibuat.'), {
+          status: response.status,
+          data: result,
+        })
       }
       if (result.payment?.mode === 'midtrans') {
         if (typeof result.payment.redirect_url !== 'string') {
           throw new Error('Midtrans did not provide a payment redirect URL.')
         }
+        const confirmation = {
+          orderNumber: result.order.orderNumber,
+          items: bag.map((item) => ({ ...item })),
+          subtotal,
+          shipping: selectedShippingRate.price,
+          total: subtotal + selectedShippingRate.price,
+        }
+        window.sessionStorage.setItem(ORDER_CONFIRMATION_KEY, JSON.stringify(confirmation))
+        setOrderConfirmation(confirmation)
+        rememberGuestOrderContact(synchronizedForm)
         window.sessionStorage.setItem('aureve_order_status_token', orderStatusTokenRef.current)
         window.location.href = result.payment.redirect_url
         return
       }
       setOrderNumber(result.order.orderNumber)
-      setCompletedOrder({ ...result.order, itemCount: bag.reduce((count, item) => count + item.quantity, 0) })
+      rememberGuestOrderContact(synchronizedForm)
+      setCompletedOrder({
+        ...result.order,
+        items: bag.map((item) => ({ ...item })),
+        itemCount: bag.reduce((count, item) => count + item.quantity, 0),
+      })
       setShowSuccess(true)
       setBag([])
       checkoutIdempotencyRef.current = { key: '', fingerprint: '' }
     } catch (requestError) {
-      setCheckoutError(requestError.message)
+      setCheckoutError(mapCheckoutError(requestError))
     } finally {
       setCheckoutBusy(false)
     }
@@ -2154,30 +2329,65 @@ function App() {
         ? paymentOrderStatusLoading ? 'Memeriksa pembayaran' : 'Status pesanan tidak tersedia'
         : paymentOrderStatus.paymentStatus === 'paid'
         ? 'Pembayaran diterima'
-        : ['failed', 'expired', 'cancelled'].includes(paymentOrderStatus.paymentStatus)
-          ? 'Pembayaran gagal / kedaluwarsa'
-          : 'Menunggu pembayaran'
+        : formatCustomerPaymentStatus(paymentOrderStatus.paymentStatus)
       return (
         <motion.div key="order-status" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
           <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
-            <p className="nav-label text-[#8A8A86]">Payment status</p>
+            <p className="nav-label text-[#8A8A86]">Status pembayaran</p>
             <h1 className="mt-3 font-display text-5xl">{statusLabel}</h1>
-            {paymentOrderStatusLoading && <p className="mt-5 text-sm text-[#686864]">Checking your order…</p>}
-            {paymentOrderStatusError && <p role="alert" className="mt-5 text-sm text-[#B3261E]">{paymentOrderStatusError}</p>}
+            {paymentOrderStatusLoading && <p className="mt-5 text-sm text-[#686864]">Pesanan sedang diperiksa…</p>}
+            {paymentOrderStatusError && <p role="alert" className="mt-5 text-sm text-[#8A4038]">{mapCheckoutError(new Error(paymentOrderStatusError))}</p>}
             {paymentOrderStatus && !paymentOrderStatusLoading && (
               <div className="mt-6 border-y border-[#D8D8D4] py-5 text-sm">
-                <p>Order {paymentOrderStatus.orderNumber}</p>
-                <p className="mt-2 text-[#686864]">Total {formatPrice(paymentOrderStatus.total, paymentOrderStatus.currencyCode)}</p>
+                <p>Nomor pesanan · {paymentOrderStatus.orderNumber}</p>
+                <p className="mt-2 text-[#686864]">Total · {formatPrice(paymentOrderStatus.total, paymentOrderStatus.currencyCode)}</p>
+                {paymentOrderStatus.paymentStatus === 'paid'
+                  && orderConfirmation?.orderNumber === paymentOrderStatus.orderNumber && (
+                    <div className="mt-5 border-t border-[#D8D8D4] pt-4 text-left">
+                      <p className="nav-label text-[#686864]">Ringkasan pesanan</p>
+                      <div className="mt-2 divide-y divide-[#D8D8D4]">
+                        {orderConfirmation.items.map((item, index) => (
+                          <div key={`${item.id}-${item.size}-${index}`} className="flex justify-between gap-4 py-3">
+                            <span>{item.name} · {item.size} · {item.quantity} pcs</span>
+                            <span>{formatPrice(item.price * item.quantity, paymentOrderStatus.currencyCode)}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="mt-3 border-t border-[#D8D8D4] pt-3 text-[#686864]">
+                        Berikutnya: cek email untuk pembaruan pembayaran. Informasi resi tersedia setelah pesanan diserahkan kepada kurir.
+                      </p>
+                    </div>
+                  )}
+                {paymentOrderStatus.paymentStatus === 'paid' && (
+                  <p className="mt-4 text-[#686864]">Simpan nomor pesanan ini untuk memudahkan Anda saat menghubungi kami.</p>
+                )}
               </div>
             )}
+            {paymentOrderStatus?.paymentStatus === 'paid'
+              && guestOrderContact
+              && user?.role !== 'customer'
+              && !guestAccountOfferDismissed && (
+                <div className="mt-6 border border-[#D8D8D4] bg-[#F7F7F5] p-5 text-left">
+                  <p className="font-display text-2xl">Simpan detail pesanan Anda</p>
+                  <p className="mt-2 text-sm text-[#686864]">Buat akun dengan email yang sama untuk melihat riwayat pesanan. Pilihan ini dapat dilewati.</p>
+                  <div className="mt-4 flex flex-wrap gap-3">
+                    <button type="button" className="border border-black bg-black px-4 py-3 text-[10px] uppercase tracking-[0.18em] text-white" onClick={openGuestAccountRegistration}>
+                      Buat akun
+                    </button>
+                    <button type="button" className="border border-[#D8D8D4] bg-white px-4 py-3 text-[10px] uppercase tracking-[0.18em] text-[#686864]" onClick={dismissGuestAccountOffer}>
+                      Nanti saja
+                    </button>
+                  </div>
+                </div>
+              )}
             <div className="mt-7 flex flex-wrap justify-center gap-3">
               {(paymentOrderStatus?.paymentStatus === 'pending' || paymentOrderStatusError) && (
                 <button type="button" disabled={paymentOrderStatusLoading} className="border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white disabled:opacity-50" onClick={refreshPaymentOrderStatus}>
-                  Check again
+                  Periksa kembali
                 </button>
               )}
               <button type="button" className="border border-[#D8D8D4] px-6 py-4 text-[10px] uppercase tracking-[0.24em]" onClick={() => setCurrentView('home')}>
-                Continue shopping
+                Lihat koleksi
               </button>
             </div>
           </section>
@@ -2240,10 +2450,10 @@ function App() {
       if (!user) {
         return (
           <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
-            <p className="nav-label text-[#8A8A86]">Your account</p>
-            <h1 className="mt-3 font-display text-5xl">Sign in to view your orders</h1>
+            <p className="nav-label text-[#8A8A86]">Akun Anda</p>
+            <h1 className="mt-3 font-display text-5xl">Masuk untuk melihat pesanan</h1>
             <button type="button" className="mt-6 border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white" onClick={() => { setAuthMode('login'); setAuthOpen(true); }}>
-              Sign in
+              Masuk
             </button>
           </section>
         )
@@ -2254,86 +2464,162 @@ function App() {
           <section className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-6">
               <div>
-                <p className="nav-label text-[#8A8A86]">Account · {user.email}</p>
-                <h1 className="font-display text-6xl md:text-7xl">Order history</h1>
+                <p className="nav-label text-[#8A8A86]">Akun · {user.email}</p>
+                <h1 className="font-display text-6xl md:text-7xl">Riwayat pesanan</h1>
               </div>
               <button type="button" className="border border-[#D8D8D4] bg-white px-5 py-3 text-[10px] uppercase tracking-[0.24em]" onClick={() => setCurrentView('home')}>
-                Continue shopping
+                Lihat koleksi
               </button>
             </div>
 
             {orderHistoryLoading ? (
-              <p className="py-12 text-sm text-[#8A8A86]">Loading orders…</p>
+              <div aria-label="Memuat riwayat pesanan" aria-busy="true" className="space-y-4">
+                {[0, 1].map((item) => (
+                  <div key={item} className="border border-[#D8D8D4] bg-white p-5 motion-safe:animate-pulse">
+                    <div className="h-5 w-40 bg-[#E8E7E2]" />
+                    <div className="mt-4 h-10 border-l border-[#D8D8D4] pl-4">
+                      <div className="h-3 w-48 bg-[#E8E7E2]" />
+                      <div className="mt-2 h-3 w-64 max-w-full bg-[#E8E7E2]" />
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : orderHistoryError ? (
-              <p role="alert" className="border border-[#B3261E]/30 bg-white px-4 py-3 text-sm text-[#B3261E]">{orderHistoryError}</p>
+              <p role="alert" className="border border-[#8A4038]/30 bg-white px-4 py-3 text-sm text-[#8A4038]">{orderHistoryError}</p>
             ) : customerOrders.length === 0 ? (
-              <div className="border-y border-[#D8D8D4] py-16 text-center">
-                <p className="font-display text-4xl">No orders yet</p>
-                <p className="mt-2 text-sm text-[#8A8A86]">Your purchases and delivery updates will appear here.</p>
+              <div className="border-y border-[#D8D8D4] bg-white px-5 py-16 text-center">
+                <div className="mx-auto flex h-14 w-14 items-center justify-center border border-[#D8D8D4] bg-[#F7F7F5]">
+                  <PackageCheck aria-hidden="true" className="h-5 w-5 text-[#686864]" />
+                </div>
+                <p className="mt-5 font-display text-4xl">Belum ada pesanan</p>
+                <p className="mt-2 text-sm text-[#686864]">Pesanan dan perkembangan pengiriman akan muncul di sini.</p>
                 <button type="button" className="mt-6 border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white" onClick={() => openCollection()}>
-                  Explore the collection
+                  Lihat koleksi
                 </button>
               </div>
             ) : (
               <div className="divide-y divide-[#D8D8D4]">
                 {customerOrders.map((order) => {
-                  const paymentLabel = order.paymentStatus === 'sandbox_pending'
-                    ? 'Pending · demo payment, no charge'
-                    : order.paymentStatus === 'paid' ? 'Paid' : order.paymentStatus
-                  const fulfillmentLabel = {
-                    processing: 'Processing',
-                    packed: 'Packed',
-                    shipped: 'Shipped',
-                    delivered: 'Delivered',
-                    cancelled: 'Cancelled',
-                  }[order.fulfillmentStatus] || order.fulfillmentStatus
-                  const shippingStatusLabel = {
-                    picked_up: 'Picked up by courier',
-                    in_transit: 'In transit',
-                    delivered: 'Delivered',
-                    returned: 'Returned',
-                    cancelled: 'Cancelled',
-                  }[order.shippingStatus]
+                  const statusJourney = getCustomerStatusSteps(order)
+                  const paymentLabel = formatCustomerPaymentStatus(order.paymentStatus)
+                  const carrierLabel = order.shippingCarrier
+                    || (order.shippingMethod === 'express' ? 'Ekspres' : 'Standar')
+                  const isCopied = copiedCustomerTrackingId === String(order.id)
+                  const copyFailed = customerTrackingCopyError === String(order.id)
                   return (
                     <article key={order.id} className="py-7">
                       <div className="flex flex-wrap items-start justify-between gap-4">
                         <div>
                           <p className="text-sm font-medium">{order.orderNumber}</p>
-                          <p className="mt-1 text-xs text-[#8A8A86]">{new Date(order.createdAt).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })} · {order.items.reduce((count, item) => count + item.quantity, 0)} items</p>
+                          <p className="mt-1 text-xs text-[#686864]">
+                            {new Date(order.createdAt).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}
+                            {' · '}
+                            {order.items.reduce((count, item) => count + item.quantity, 0)} item
+                          </p>
                         </div>
                         <p className="font-medium">{formatPrice(order.total, order.currencyCode)}</p>
                       </div>
                       <div className="mt-5 grid gap-4 border-y border-[#D8D8D4] py-4 text-sm sm:grid-cols-2">
-                        <div><p className="nav-label text-[#8A8A86]">Payment</p><p className="mt-1">{paymentLabel}</p></div>
-                        <div><p className="nav-label text-[#8A8A86]">Delivery status</p><p className="mt-1">{fulfillmentLabel} · {order.shippingCarrier || (order.shippingMethod === 'express' ? 'Express' : 'Standard')}{order.shippingService ? ` · ${order.shippingService}` : ''}</p></div>
-                        {shippingStatusLabel && (
-                          <div>
-                            <p className="nav-label text-[#8A8A86]">Carrier tracking</p>
-                            <p className="mt-1">{shippingStatusLabel}</p>
-                            {order.shippingStatusUpdatedAt && (
-                              <p className="mt-1 text-xs text-[#8A8A86]">
-                                Updated {new Date(order.shippingStatusUpdatedAt).toLocaleString('id-ID')}
-                              </p>
-                            )}
-                            {order.trackingUrl && (
-                              <a className="mt-2 inline-block text-xs underline underline-offset-4" href={order.trackingUrl} target="_blank" rel="noreferrer">
-                                Track shipment
-                              </a>
-                            )}
-                          </div>
+                        <div>
+                          <p className="nav-label text-[#8A8A86]">Pembayaran</p>
+                          <p className="mt-1" style={{ color: order.paymentStatus === 'paid' ? CUSTOMER_STATUS_COLORS.success : CUSTOMER_STATUS_COLORS.active }}>
+                            {paymentLabel}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="nav-label text-[#8A8A86]">Layanan pengiriman</p>
+                          <p className="mt-1">{carrierLabel}{order.shippingService ? ` · ${order.shippingService}` : ''}</p>
+                        </div>
+                      </div>
+                      <div className="mt-5">
+                        <p className="nav-label mb-4 text-[#8A8A86]">Perjalanan pesanan</p>
+                        {statusJourney.message && (
+                          <p
+                            className="mb-4 text-sm"
+                            style={{
+                              color: statusJourney.status === 'cancelled' || statusJourney.status === 'payment_failed'
+                                ? CUSTOMER_STATUS_COLORS.danger
+                                : statusJourney.status === 'returned'
+                                  ? CUSTOMER_STATUS_COLORS.warning
+                                  : CUSTOMER_STATUS_COLORS.completed,
+                            }}
+                          >
+                            {statusJourney.message}
+                          </p>
+                        )}
+                        {statusJourney.steps.length > 0 && (
+                          <ol className="ml-1 space-y-3 border-l border-[#D8D8D4] pl-5">
+                            {statusJourney.steps.map((step) => {
+                              const color = step.id === 'cancelled'
+                                ? CUSTOMER_STATUS_COLORS.danger
+                                : CUSTOMER_STATUS_COLORS[step.state]
+                              return (
+                                <li key={step.id} className="relative flex items-center gap-3 text-sm">
+                                  <span
+                                    aria-hidden="true"
+                                    className="absolute -left-[25px] h-2.5 w-2.5 border"
+                                    style={{
+                                      borderColor: color,
+                                      backgroundColor: step.state === 'upcoming' ? '#F7F7F5' : color,
+                                    }}
+                                  />
+                                  <span style={{ color }}>{step.label}</span>
+                                  {step.state === 'active' && step.id !== 'cancelled' && (
+                                    <span className="nav-label text-[#686864]">Tahap saat ini</span>
+                                  )}
+                                </li>
+                              )
+                            })}
+                          </ol>
                         )}
                       </div>
+                      {(order.trackingNumber || order.shippingStatusUpdatedAt) && (
+                        <div className="mt-5 border border-[#D8D8D4] bg-[#F7F7F5] p-4">
+                          {order.trackingNumber && (
+                            <>
+                              <p className="nav-label text-[#8A8A86]">Nomor resi · {carrierLabel}</p>
+                              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2">
+                                <span className="break-all text-sm font-medium">{order.trackingNumber}</span>
+                                <button
+                                  type="button"
+                                  className="text-xs underline underline-offset-4 focus-ring"
+                                  onClick={() => copyCustomerTrackingNumber(order)}
+                                >
+                                  {isCopied ? 'Tersalin' : 'Salin'}
+                                </button>
+                                {order.trackingUrl && (
+                                  <a
+                                    className="text-xs underline underline-offset-4 focus-ring"
+                                    href={order.trackingUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                  >
+                                    Lacak paket
+                                  </a>
+                                )}
+                              </div>
+                              {isCopied && <p role="status" className="mt-2 text-xs text-[#596B3D]">Nomor resi tersalin.</p>}
+                              {copyFailed && <p role="status" className="mt-2 text-xs text-[#8A4038]">Nomor resi belum dapat disalin. Silakan salin secara manual.</p>}
+                            </>
+                          )}
+                          {order.shippingStatusUpdatedAt && (
+                            <p className={`${order.trackingNumber ? 'mt-3' : ''} text-xs text-[#686864]`}>
+                              Status terakhir diperbarui · {formatCustomerStatusTime(order.shippingStatusUpdatedAt)}
+                            </p>
+                          )}
+                        </div>
+                      )}
                       <div className="divide-y divide-[#E9E9E6]">
                         {order.items.map((item, index) => (
                           <div key={`${item.name}-${item.size}-${index}`} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
-                            <p>{item.name} <span className="text-xs text-[#8A8A86]">· Size {item.size} · Qty {item.quantity}</span></p>
+                            <p>{item.name} <span className="text-xs text-[#8A8A86]">· Ukuran {item.size} · Jumlah {item.quantity}</span></p>
                             <p>{formatPrice(item.unitPrice * item.quantity, order.currencyCode)}</p>
                           </div>
                         ))}
                       </div>
                       <div className="mt-2 flex justify-between text-sm text-[#686864]">
-                        <span>Shipping</span>
-                        <span>{order.shipping === 0 ? 'Free' : formatPrice(order.shipping, order.currencyCode)}</span>
+                        <span>Pengiriman</span>
+                        <span>{order.shipping === 0 ? 'Gratis' : formatPrice(order.shipping, order.currencyCode)}</span>
                       </div>
                     </article>
                   )
@@ -2457,7 +2743,7 @@ function App() {
             <div className="mb-6 flex items-center gap-2 text-[10px] uppercase tracking-[0.26em] text-[#8A8A86]">
               <button type="button" className="inline-flex items-center gap-2 hover:text-black" onClick={() => setCurrentView('plp')}>
                 <ChevronRight className="h-3 w-3 rotate-180" />
-                Back to collection
+                Kembali ke koleksi
               </button>
             </div>
             <div className="grid gap-8 lg:grid-cols-[1.15fr_0.85fr]">
@@ -2490,65 +2776,128 @@ function App() {
                     <h1 className="font-display text-5xl leading-none">{selectedProduct.name}</h1>
                     <div className="flex items-center justify-between">
                       <p className="text-xl">{formatPrice(selectedProduct.price)}</p>
-                      <span className="text-[10px] uppercase tracking-[0.16em] text-[#686864]">Reviews not available</span>
+                      <span className="text-[10px] uppercase tracking-[0.16em] text-[#686864]">Ulasan belum tersedia</span>
                     </div>
                     <dl className="grid grid-cols-2 gap-4 border-y border-[#D8D8D4] py-4 text-sm">
-                      <div><dt className="text-xs text-[#686864]">Color</dt><dd className="mt-1">{selectedProduct.color}</dd></div>
-                      <div><dt className="text-xs text-[#686864]">Material</dt><dd className="mt-1">{selectedProduct.material}</dd></div>
+                      <div><dt className="text-xs text-[#686864]">Warna</dt><dd className="mt-1">{selectedProduct.color}</dd></div>
+                      <div><dt className="text-xs text-[#686864]">Bahan</dt><dd className="mt-1">{selectedProduct.material}</dd></div>
                     </dl>
                     {selectedProduct.description && <p className="text-sm leading-relaxed text-[#30302E]">{selectedProduct.description}</p>}
                   </div>
 
                   <div className="space-y-4">
                     <div className="flex items-center justify-between gap-3">
-                      <p className="nav-label text-[#686864]">Select size</p>
-                      <span className="text-xs text-[#686864]">{selectedProduct.sizes.length} available</span>
+                      <p className="nav-label text-[#686864]">Pilih ukuran</p>
+                      <button
+                        type="button"
+                        aria-expanded={sizeGuideOpen}
+                        aria-controls="product-size-guide"
+                        className="text-xs text-[#686864] underline underline-offset-4 focus-ring"
+                        onClick={() => setSizeGuideOpen((open) => !open)}
+                      >
+                        {sizeGuideOpen ? 'Tutup panduan ukuran' : 'Panduan ukuran'}
+                      </button>
                     </div>
-                    <div className={`grid gap-2 ${selectedProduct.sizes.includes('One Size') ? 'grid-cols-1' : 'grid-cols-4'}`}>
-                      {(selectedProduct.sizes.includes('One Size') ? selectedProduct.sizes : sizeOptions).map((size) => {
-                        const isDisabled = !selectedProduct.sizes.includes(size)
-                          || (selectedProduct.stockBySize?.[size] ?? 0) <= 0
+                    <div className={`grid gap-2 ${selectedProduct.sizes.includes('One Size') ? 'grid-cols-1' : 'grid-cols-2 sm:grid-cols-5'}`}>
+                      {selectedProduct.sizes.map((size) => {
+                        const stock = selectedProduct.stockBySize?.[size] ?? 0
+                        const isDisabled = stock <= 0
                         const active = selectedSize === size
                         return (
                           <button
                             key={size}
                             type="button"
                             disabled={isDisabled}
-                            className={`flex h-12 items-center justify-center border text-[11px] uppercase tracking-[0.18em] transition-all ${
+                            aria-label={`${size}, ${stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}`}
+                            className={`flex min-h-14 flex-col items-center justify-center gap-1 border px-2 py-2 text-[11px] uppercase tracking-[0.14em] transition-all ${
                               active
                                 ? 'border-black bg-black text-white'
                                 : isDisabled
-                                  ? 'border-[#E9E9E6] bg-[#F7F7F5] text-[#8A8A86]'
+                                  ? 'border-[#D8D8D4] bg-[#F7F7F5] text-[#686864]'
                                   : 'border-[#D8D8D4] bg-white text-black hover:border-black'
-                            } ${error ? 'animate-[shake_0.35s_ease-in-out]' : ''}`}
+                            }`}
                             onClick={() => {
                               setSelectedSize(size)
                               setError('')
                             }}
                           >
-                            {size}
+                            <span>{size}</span>
+                            <span
+                              className="text-[9px] normal-case tracking-normal"
+                              style={{
+                                color: active ? '#FFFFFF' : stock === 0
+                                  ? CUSTOMER_STATUS_COLORS.danger
+                                  : stock <= 2
+                                    ? CUSTOMER_STATUS_COLORS.warning
+                                    : CUSTOMER_STATUS_COLORS.completed,
+                              }}
+                            >
+                              {stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}
+                            </span>
                           </button>
                         )
                       })}
                     </div>
-                    {error && <p className="text-sm text-[#B3261E]">{error}</p>}
+                    <AnimatePresence initial={false}>
+                      {sizeGuideOpen && (
+                        <motion.div
+                          id="product-size-guide"
+                          initial={reduceMotion ? false : { opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          exit={reduceMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                          transition={{ duration: reduceMotion ? 0 : 0.2 }}
+                          className="overflow-hidden border border-[#D8D8D4] bg-[#F7F7F5] p-4"
+                        >
+                          <p className="nav-label text-[#686864]">{selectedProduct.category} · Panduan ukuran</p>
+                          <table className="mt-3 w-full border-collapse text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-[#D8D8D4] text-[#686864]">
+                                <th scope="col" className="py-2 font-medium">Ukuran</th>
+                                <th scope="col" className="py-2 font-medium">Ketersediaan produk ini</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {categorySizeOptions.map((size) => {
+                                const productHasSize = selectedProduct.sizes.includes(size)
+                                const stock = selectedProduct.stockBySize?.[size] ?? 0
+                                return (
+                                  <tr key={size} className="border-b border-[#D8D8D4] last:border-0">
+                                    <th scope="row" className="py-2 font-medium">{size}</th>
+                                    <td className="py-2 text-[#686864]">
+                                      {!productHasSize ? 'Tidak tersedia pada produk ini' : stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}
+                                    </td>
+                                  </tr>
+                                )
+                              })}
+                            </tbody>
+                          </table>
+                          <p className="mt-3 text-xs leading-relaxed text-[#686864]">
+                            Ukuran mengikuti label pada produk. Detail ukuran badan belum tersedia.
+                          </p>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                    {error && <p role="alert" className="text-sm text-[#8A4038]">{error}</p>}
                   </div>
 
                   <button
                     type="button"
-                    className="w-full border border-black bg-black px-6 py-4 text-[11px] uppercase tracking-[0.26em] text-white transition-colors hover:bg-[#30302E] focus-ring"
+                    disabled={!canAddSelectedSize}
+                    aria-describedby={addToBagReason ? 'add-to-bag-reason' : undefined}
+                    className="w-full border border-black bg-black px-6 py-4 text-[11px] uppercase tracking-[0.26em] text-white transition-colors hover:bg-[#30302E] focus-ring disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={handleAddToBag}
                   >
-                    Add to bag
+                    Tambahkan ke bag
                   </button>
+                  {addToBagReason && <p id="add-to-bag-reason" role="status" className="text-xs text-[#686864]">{addToBagReason}</p>}
 
                   <div className="space-y-3 border-t border-[#D8D8D4] pt-4">
                     {[
-                      { key: 'size', label: 'Size & fit', content: `Available sizes: ${selectedProduct.sizes.join(', ')}. Detailed garment measurements and fit notes are not available for this item yet.` },
-                      { key: 'composition', label: 'Composition', content: selectedProduct.material },
-                      { key: 'care', label: 'Care', content: 'Care instructions are not available for this item yet.' },
-                      { key: 'shipping', label: 'Shipping', content: 'Standard delivery is estimated to take 3–5 business days; express delivery is estimated to take 1–2 business days. Standard shipping is complimentary on orders above Rp8.000.000.' },
-                      { key: 'returns', label: 'Returns', content: 'A returns policy has not been configured for this demo store.' },
+                      { key: 'size', label: 'Ukuran & fit', content: `Ukuran yang tersedia: ${selectedProduct.sizes.join(', ')}. Detail ukuran badan belum tersedia untuk produk ini.` },
+                      { key: 'composition', label: 'Komposisi', content: selectedProduct.material },
+                      { key: 'care', label: 'Perawatan', content: 'Petunjuk perawatan belum tersedia untuk produk ini.' },
+                      { key: 'shipping', label: 'Pengiriman', content: 'Pengiriman standar diperkirakan 3–5 hari kerja; ekspres 1–2 hari kerja. Gratis ongkir standar berlaku mulai Rp8.000.000.' },
+                      { key: 'returns', label: 'Retur', content: 'Kebijakan retur belum dikonfigurasi untuk toko demo ini. Silakan hubungi layanan pelanggan untuk informasi lebih lanjut.' },
                     ].map((item) => (
                       <AccordionItem
                         key={item.key}
@@ -3073,16 +3422,14 @@ function App() {
               <div className="space-y-8">
                 <div className="flex items-center justify-between border-b border-[#D8D8D4] pb-5">
                   <div>
-                    <p className="nav-label text-[#8A8A86]">Checkout</p>
+                    <p className="nav-label text-[#8A8A86]">Penyelesaian pesanan</p>
                     <h1 className="font-display text-5xl">AUREVÉ</h1>
                   </div>
-                  <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.24em] text-[#8A8A86]">
-                    {['Information', 'Shipping', 'Payment', 'Complete'].map((label, index) => (
-                      <div key={label} className="flex items-center gap-2">
-                        <div className={`flex h-6 w-6 items-center justify-center border ${checkoutStep >= index ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white text-[#8A8A86]'}`}>
-                          {index + 1}
-                        </div>
-                        {index < 3 && <span className="hidden md:inline">{label}</span>}
+                  <div aria-label="Tahap checkout" className="flex items-center gap-3 text-[10px] uppercase tracking-[0.16em] sm:gap-5 sm:text-[11px] sm:tracking-[0.2em]">
+                    {['Informasi', 'Pengiriman', 'Pembayaran'].map((label, index) => (
+                      <div key={label} aria-current={checkoutStep === index ? 'step' : undefined} className={`border-b-2 pb-2 transition-colors ${checkoutStep === index ? 'border-black font-medium text-black' : 'border-[#D8D8D4] text-[#686864]'}`}>
+                        <span className="sm:hidden">{index + 1}</span>
+                        <span className="hidden sm:inline">{label}</span>
                       </div>
                     ))}
                   </div>
@@ -3104,30 +3451,54 @@ function App() {
                         <Check className="h-7 w-7" />
                       </div>
                       <div>
-                        <p className="nav-label text-[#8A8A86]">Order complete</p>
-                        <h2 className="font-display text-5xl">Your order is recorded.</h2>
+                        <p className="nav-label text-[#8A8A86]">Pesanan berhasil</p>
+                        <h2 className="font-display text-5xl">Terima kasih.</h2>
                       </div>
                       <p className="mx-auto max-w-lg text-sm text-[#8A8A86]">
-                        Order {orderNumber} is saved in demo mode. No payment was taken. A live payment provider and shipping carrier are not connected yet.
+                        Nomor pesanan <strong className="text-black">{orderNumber}</strong>. Simpan nomor ini untuk melihat perkembangan pesanan dan pengiriman.
                       </p>
-                      <button type="button" className="border border-black bg-black px-6 py-4 text-[11px] uppercase tracking-[0.28em] text-white hover:bg-[#30302E]" onClick={() => { setCurrentView('home'); setShowSuccess(false); setCheckoutStep(0); }}>
-                        Continue shopping
-                      </button>
+                      <div className="mx-auto max-w-lg border-y border-[#D8D8D4] py-4 text-left">
+                        <div className="divide-y divide-[#D8D8D4]">
+                          {summaryItems.map((item, index) => (
+                            <div key={`${item.id}-${item.size}-${index}`} className="flex justify-between gap-4 py-3 text-sm">
+                              <span>{item.name} · {item.size} · {item.quantity} pcs</span>
+                              <span>{formatPrice(item.price * item.quantity)}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="mt-3 flex justify-between border-t border-[#D8D8D4] pt-3 text-sm font-medium">
+                          <span>Total</span>
+                          <span>{formatPrice(summaryTotal)}</span>
+                        </div>
+                      </div>
+                      <p className="mx-auto max-w-lg text-sm leading-relaxed text-[#686864]">
+                        Periksa email untuk pembaruan pesanan. Informasi resi akan tersedia setelah pesanan diserahkan kepada kurir.
+                      </p>
+                      <div className="flex flex-col justify-center gap-3 sm:flex-row">
+                        {user && (
+                          <button type="button" className="border border-[#D8D8D4] px-6 py-4 text-[11px] uppercase tracking-[0.24em]" onClick={() => { setCurrentView('orders'); setShowSuccess(false); }}>
+                            Lihat pesanan
+                          </button>
+                        )}
+                        <button type="button" className="border border-black bg-black px-6 py-4 text-[11px] uppercase tracking-[0.28em] text-white hover:bg-[#30302E]" onClick={() => { setCurrentView('home'); setShowSuccess(false); setCheckoutStep(0); }}>
+                          Lanjut melihat koleksi
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="space-y-6">
                       {checkoutStep === 0 && (
                         <div className="space-y-6">
                           <div>
-                            <p className="nav-label text-[#686864]">{user ? 'Your account' : 'Guest checkout'}</p>
-                            <h2 className="font-display text-4xl">Contact details</h2>
-                            {!user && <p className="mt-2 text-sm text-[#686864]">No account is needed. We’ll use these details for your order and delivery updates.</p>}
+                            <p className="nav-label text-[#686864]">{user ? 'Akun Anda' : 'Checkout tamu'}</p>
+                            <h2 className="font-display text-4xl">Informasi kontak</h2>
+                            {!user && <p className="mt-2 text-sm text-[#686864]">Anda dapat menyelesaikan pesanan tanpa membuat akun. Informasi ini digunakan untuk pesanan dan pembaruan pengiriman.</p>}
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <InputField label="First name" name="firstName" autoComplete="given-name" value={checkoutForm.firstName} onChange={(value) => updateCheckoutField('firstName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
-                            <InputField label="Last name" name="lastName" autoComplete="family-name" value={checkoutForm.lastName} onChange={(value) => updateCheckoutField('lastName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
-                            <div className="md:col-span-2"><InputField label="Email address" name="email" autoComplete="email" type="email" value={checkoutForm.email} onChange={(value) => updateCheckoutField('email', value)} invalid={checkoutMissingFields.includes('contactEmail')} error={checkoutMissingFields.includes('contactEmail') ? checkoutShippingFieldMessages.contactEmail : ''} required /></div>
-                            <div className="md:col-span-2"><InputField label="Phone" name="phone" autoComplete="tel" type="tel" value={checkoutForm.phone} onChange={(value) => updateCheckoutField('phone', value)} invalid={checkoutMissingFields.includes('contactPhone')} error={checkoutMissingFields.includes('contactPhone') ? checkoutShippingFieldMessages.contactPhone : ''} required /></div>
+                            <InputField label="Nama depan" name="firstName" autoComplete="given-name" value={checkoutForm.firstName} onChange={(value) => updateCheckoutField('firstName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <InputField label="Nama belakang" name="lastName" autoComplete="family-name" value={checkoutForm.lastName} onChange={(value) => updateCheckoutField('lastName', value)} invalid={checkoutMissingFields.includes('contactName')} error={checkoutMissingFields.includes('contactName') ? checkoutShippingFieldMessages.contactName : ''} required />
+                            <div className="md:col-span-2"><InputField label="Alamat email" name="email" autoComplete="email" type="email" value={checkoutForm.email} onChange={(value) => updateCheckoutField('email', value)} invalid={checkoutMissingFields.includes('contactEmail')} error={checkoutMissingFields.includes('contactEmail') ? checkoutShippingFieldMessages.contactEmail : ''} required /></div>
+                            <div className="md:col-span-2"><InputField label="Nomor telepon" name="phone" autoComplete="tel" type="tel" value={checkoutForm.phone} onChange={(value) => updateCheckoutField('phone', value)} invalid={checkoutMissingFields.includes('contactPhone')} error={checkoutMissingFields.includes('contactPhone') ? checkoutShippingFieldMessages.contactPhone : ''} required /></div>
                           </div>
                         </div>
                       )}
@@ -3135,38 +3506,58 @@ function App() {
                       {checkoutStep === 1 && (
                         <div className="space-y-6">
                           <div>
-                            <p className="nav-label text-[#8A8A86]">Shipping</p>
-                            <h2 className="font-display text-4xl">Delivery information</h2>
+                            <p className="nav-label text-[#8A8A86]">Pengiriman</p>
+                            <h2 className="font-display text-4xl">Alamat tujuan</h2>
                           </div>
                           <div className="grid gap-5 md:grid-cols-2">
-                            <div className="md:col-span-2"><TextAreaField label="Alamat lengkap (jalan, nomor, RT/RW)" name="address" autoComplete="street-address" value={checkoutForm.address} onChange={(value) => updateCheckoutField('address', value)} invalid={checkoutMissingFields.includes('address')} error={checkoutMissingFields.includes('address') ? checkoutShippingFieldMessages.address : ''} required /></div>
+                            <div className="md:col-span-2"><TextAreaField label="Alamat jalan, nomor, RT/RW" name="address" autoComplete="street-address" value={checkoutForm.address} onChange={(value) => updateCheckoutField('address', value)} invalid={checkoutMissingFields.includes('address')} error={checkoutMissingFields.includes('address') ? checkoutShippingFieldMessages.address : ''} required /></div>
                             <InputField label="Kecamatan" name="district" value={checkoutForm.district} onChange={(value) => updateCheckoutField('district', value)} invalid={checkoutMissingFields.includes('district')} error={checkoutMissingFields.includes('district') ? checkoutShippingFieldMessages.district : ''} required />
                             <InputField label="Kota" name="city" autoComplete="address-level2" value={checkoutForm.city} onChange={(value) => updateCheckoutField('city', value)} invalid={checkoutMissingFields.includes('city')} error={checkoutMissingFields.includes('city') ? checkoutShippingFieldMessages.city : ''} required />
                             <InputField label="Provinsi" name="province" autoComplete="address-level1" value={checkoutForm.province} onChange={(value) => updateCheckoutField('province', value)} invalid={checkoutMissingFields.includes('province')} error={checkoutMissingFields.includes('province') ? checkoutShippingFieldMessages.province : ''} required />
                             <InputField label="Kode pos" name="postalCode" autoComplete="postal-code" value={checkoutForm.postalCode} onChange={(value) => updateCheckoutField('postalCode', value)} invalid={checkoutMissingFields.includes('postalCode')} error={checkoutMissingFields.includes('postalCode') ? checkoutShippingFieldMessages.postalCode : ''} required />
                             <div className="md:col-span-2"><InputField label="Negara" name="country" autoComplete="country-name" value={checkoutForm.country} onChange={(value) => updateCheckoutField('country', value)} invalid={checkoutMissingFields.includes('country')} error={checkoutMissingFields.includes('country') ? checkoutShippingFieldMessages.country : ''} required /></div>
                             <div className="space-y-3 md:col-span-2">
-                              <p className="nav-label text-[#8A8A86]">Delivery service</p>
+                              <p className="nav-label text-[#8A8A86]">Pilih layanan pengiriman</p>
                               {shippingRatesLoading ? (
-                                <p role="status" className="text-sm text-[#686864]">Memuat tarif...</p>
+                                <div role="status" aria-label="Memuat pilihan pengiriman" className="grid gap-3 sm:grid-cols-2">
+                                  {[0, 1, 2, 3].map((skeleton) => (
+                                    <div key={skeleton} className="animate-pulse border border-[#D8D8D4] bg-[#F7F7F5] p-4" aria-hidden="true">
+                                      <div className="h-4 w-2/3 bg-[#E9E9E6]" />
+                                      <div className="mt-3 h-3 w-1/3 bg-[#E9E9E6]" />
+                                    </div>
+                                  ))}
+                                </div>
                               ) : shippingRatesDebouncing ? (
                                 <p role="status" className="text-sm text-[#686864]">Tarif akan dimuat setelah alamat selesai diisi.</p>
                               ) : shippingRatesError ? (
-                                <p role="alert" className="text-sm text-[#B3261E]">{shippingRatesError}</p>
+                                <p role="alert" className="text-sm text-[#8A4038]">{shippingRatesError}</p>
                               ) : shippingRates.length === 0 ? (
-                                <p className="text-sm text-[#686864]">Lengkapi detail alamat agar tarif dapat dimuat.</p>
+                                <p className="text-sm text-[#686864]">Lengkapi alamat dan kode pos untuk melihat pilihan pengiriman.</p>
                               ) : (
                                 <div className="grid gap-3 sm:grid-cols-2">
                                   {shippingRates.map((rate) => (
-                                    <button key={rate.id} type="button" aria-pressed={selectedShippingRateId === rate.id} className={`border p-4 text-left ${selectedShippingRateId === rate.id ? 'border-black bg-[#F7F7F5]' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setSelectedShippingRateId(rate.id)}>
-                                      <span className="flex items-center justify-between gap-3 text-sm font-medium">{rate.courier} · {rate.service}<span className="shrink-0">{rate.price === 0 ? 'Free' : formatPrice(rate.price)}</span></span>
-                                      <span className="mt-2 block text-xs text-[#8A8A86]">{rate.etd || 'Delivery estimate unavailable'}</span>
+                                    <button key={rate.id} type="button" aria-pressed={selectedShippingRateId === rate.id} className={`border p-4 text-left focus-ring ${selectedShippingRateId === rate.id ? 'border-black bg-[#F7F7F5]' : 'border-[#D8D8D4] bg-white'}`} onClick={() => setSelectedShippingRateId(rate.id)}>
+                                      <span className="flex items-start justify-between gap-3 text-sm font-medium">
+                                        <span>{rate.courier} · {rate.service}</span>
+                                        <span className="shrink-0">{rate.price === 0 ? 'Gratis' : formatPrice(rate.price)}</span>
+                                      </span>
+                                      <span className="mt-2 block text-xs text-[#686864]">Estimasi {rate.etd || 'belum tersedia'}</span>
+                                      {cheapestShippingRate?.id === rate.id && shippingRates.length > 1 && (
+                                        <span className="mt-3 inline-block border border-[#9A7B3F]/50 px-2 py-1 text-[9px] uppercase tracking-[0.16em] text-[#765D2E]">Paling hemat</span>
+                                      )}
                                     </button>
                                   ))}
                                 </div>
                               )}
-                              {subtotal >= 8000000 && shippingRates.length > 0 && (
-                                <p className="text-xs text-[#686864]">Shipping is complimentary on orders above Rp8.000.000.</p>
+                              {shippingRates.length > 0 && (
+                                <p className="text-xs text-[#686864]">
+                                  {remainingForFreeShipping === 0
+                                    ? 'Gratis ongkir standar berlaku untuk pesanan ini.'
+                                    : `Belanja ${formatPrice(remainingForFreeShipping)} lagi untuk mendapat gratis ongkir standar.`}
+                                </p>
+                              )}
+                              {shippingRates.length > 0 && !selectedShippingRate && (
+                                <p role="status" className="text-xs text-[#686864]">Pilih layanan pengiriman untuk melanjutkan.</p>
                               )}
                               <button type="button" className="text-xs underline underline-offset-4 disabled:opacity-50" disabled={shippingRatesLoading} onClick={handleReloadShippingRates}>
                                 Muat ulang tarif
@@ -3179,29 +3570,38 @@ function App() {
                       {checkoutStep === 2 && (
                         <div className="space-y-6">
                           <div>
-                            <p className="nav-label text-[#8A8A86]">Payment</p>
-                            <h2 className="font-display text-4xl">Secure payment</h2>
+                            <p className="nav-label text-[#8A8A86]">Pembayaran</p>
+                            <h2 className="font-display text-4xl">Pembayaran aman</h2>
                           </div>
                           <div className="border border-[#D8D8D4] bg-[#F7F7F5] p-5">
-                            <p className="text-sm font-medium">Midtrans Snap · Sandbox</p>
-                            <p className="mt-2 text-sm text-[#8A8A86]">You will be redirected to Midtrans to complete your sandbox payment. No real charge will be made.</p>
+                            <p className="text-sm font-medium">Pembayaran melalui Midtrans</p>
+                            <p className="mt-2 text-sm text-[#8A8A86]">Anda akan diarahkan ke Midtrans untuk menyelesaikan pembayaran.</p>
                           </div>
                         </div>
                       )}
 
                       {checkoutError && <p role="alert" className="text-sm text-[#B3261E]">{checkoutError}</p>}
                       {checkoutMissingFields.length > 0 && (
-                        <p className="text-sm text-[#B3261E]">Lengkapi: {checkoutMissingFields.map(getShippingFieldLabel).join(', ')}</p>
+                        <p role="status" className="text-sm text-[#8A4038]">Lengkapi {checkoutMissingFields.map(getShippingFieldLabel).join(' dan ')} untuk melanjutkan.</p>
                       )}
 
-                      <div className="flex justify-between gap-4 pt-4">
+                      <div className="sticky bottom-0 z-10 -mx-6 mt-4 flex justify-between gap-4 border-t border-[#D8D8D4] bg-white px-6 py-4 md:-mx-8 md:px-8 lg:static lg:mx-0 lg:border-0 lg:bg-transparent lg:px-0 lg:py-0">
                         <button type="button" className="border border-[#D8D8D4] px-5 py-3 text-[10px] uppercase tracking-[0.24em] disabled:opacity-30" disabled={checkoutStep === 0} onClick={() => setCheckoutStep((step) => step - 1)}>
-                          Back
+                          Kembali
                         </button>
                         <button type="button" disabled={checkoutBusy || (checkoutStep === 1 && (shippingRatesLoading || shippingRatesDebouncing || !selectedShippingRate || Boolean(shippingRatesError)))} className="border border-black bg-black px-6 py-3 text-[10px] uppercase tracking-[0.24em] text-white hover:bg-[#30302E] disabled:opacity-50" onClick={checkoutStep === 2 ? handlePlaceOrder : advanceCheckout}>
-                          {checkoutBusy ? 'Opening payment' : checkoutStep === 2 ? 'Continue to payment' : 'Continue'}
+                          {checkoutBusy ? 'Membuka pembayaran' : checkoutStep === 2 ? 'Bayar sekarang' : 'Lanjut'}
                         </button>
                       </div>
+                      {checkoutStep === 2 && (
+                        <p className="text-xs leading-relaxed text-[#686864]">
+                          Informasi{' '}
+                          <a className="underline underline-offset-4" href={`mailto:${contactDetails.email}?subject=Informasi%20pengiriman`}>pengiriman</a>
+                          {' '}dan{' '}
+                          <a className="underline underline-offset-4" href={`mailto:${contactDetails.email}?subject=Informasi%20retur`}>retur</a>
+                          {' '}dapat ditanyakan kepada layanan pelanggan. Kebijakan retur belum dikonfigurasi untuk toko demo ini.
+                        </p>
+                      )}
                     </div>
                   )}
                 </form>
@@ -3209,12 +3609,20 @@ function App() {
 
               <aside className="lg:sticky lg:top-28 lg:h-fit">
                 <div className="border border-[#D8D8D4] bg-[#F7F7F5] p-6 md:p-8">
-                  <div className="mb-6 flex items-center justify-between border-b border-[#D8D8D4] pb-4">
-                    <p className="nav-label text-[#8A8A86]">Order summary</p>
-                    <span className="text-sm text-black">{checkoutItemCount} {checkoutItemCount === 1 ? 'item' : 'items'}</span>
-                  </div>
-                  <div className="space-y-4">
-                    {bag.map((item) => (
+                  <button type="button" aria-expanded={checkoutSummaryOpen} className="mb-5 flex w-full items-center justify-between border-b border-[#D8D8D4] pb-4 text-left lg:hidden" onClick={() => setCheckoutSummaryOpen((open) => !open)}>
+                    <span>
+                      <span className="nav-label block text-[#8A8A86]">Ringkasan · {checkoutItemCount} item</span>
+                      <span className="mt-1 block text-sm font-medium text-black">Total {formatPrice(summaryTotal)}</span>
+                    </span>
+                    <ChevronRight className={`h-4 w-4 transition-transform ${checkoutSummaryOpen ? 'rotate-90' : ''}`} />
+                  </button>
+                  <div className={`${checkoutSummaryOpen ? 'block' : 'hidden'} lg:block`}>
+                    <div className="mb-6 hidden items-center justify-between border-b border-[#D8D8D4] pb-4 lg:flex">
+                      <p className="nav-label text-[#8A8A86]">Ringkasan pesanan</p>
+                      <span className="text-sm text-black">{checkoutItemCount} item</span>
+                    </div>
+                    <div className="space-y-4">
+                    {summaryItems.map((item) => (
                       <div key={`${item.id}-${item.size}`} className="flex gap-4 border-b border-[#D8D8D4] pb-4">
                         <div className="h-20 w-16 overflow-hidden border border-[#D8D8D4] bg-white">
                           <img src={productCatalog.find((product) => product.id === item.id)?.gallery[0]} alt={item.name} className="h-full w-full object-cover" />
@@ -3223,7 +3631,7 @@ function App() {
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <p className="text-sm font-medium">{item.name}</p>
-                              <p className="text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Size {item.size}</p>
+                              <p className="text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Ukuran {item.size} · {item.quantity} pcs</p>
                             </div>
                             <p className="text-sm">{formatPrice(item.price * item.quantity)}</p>
                           </div>
@@ -3233,9 +3641,10 @@ function App() {
                   </div>
 
                   <div className="mt-6 space-y-3 text-sm">
-                    <div className="flex items-center justify-between"><span>Subtotal</span><span>{formatPrice(showSuccess ? completedOrder?.subtotal || 0 : subtotal)}</span></div>
-                    <div className="flex items-center justify-between"><span>Shipping</span><span>{showSuccess ? completedOrder?.shipping === 0 ? 'Free' : formatPrice(completedOrder?.shipping || 0) : selectedShippingRate ? shipping === 0 ? 'Free' : formatPrice(shipping) : 'Choose delivery'}</span></div>
-                    <div className="flex items-center justify-between border-t border-[#D8D8D4] pt-3 text-base font-medium"><span>Total</span><span>{formatPrice(showSuccess ? completedOrder?.total || 0 : total)}</span></div>
+                    <div className="flex items-center justify-between"><span>Subtotal</span><span>{formatPrice(summarySubtotal)}</span></div>
+                    <div className="flex items-center justify-between"><span>Pengiriman</span><span>{showSuccess ? summaryShipping === 0 ? 'Gratis' : formatPrice(summaryShipping || 0) : selectedShippingRate ? shipping === 0 ? 'Gratis' : formatPrice(shipping) : 'Pilih layanan'}</span></div>
+                    <div className="flex items-center justify-between border-t border-[#D8D8D4] pt-3 text-base font-medium"><span>Total</span><span>{formatPrice(summaryTotal)}</span></div>
+                  </div>
                   </div>
                 </div>
               </aside>
@@ -3385,9 +3794,9 @@ function App() {
             <button type="button" className={`hidden h-10 w-10 items-center justify-center border md:flex ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label={user ? `Account for ${user.name}` : 'Account'} onClick={() => { setAuthError(''); setAuthOpen(true); }}>
               <User className="h-4 w-4" />
             </button>
-            <button type="button" className={`relative flex h-10 w-10 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label="Shopping bag" onClick={() => setCartOpen(true)}>
+            <button type="button" className={`relative flex h-10 w-10 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label={`Buka bag, ${bagItemCount} item`} onClick={() => setCartOpen(true)}>
               <ShoppingBag className="h-4 w-4" />
-              <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center bg-black px-1 text-[9px] text-white">{bagItemCount}</span>
+              <span aria-hidden="true" className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center bg-black px-1 text-[9px] text-white">{bagItemCount}</span>
             </button>
           </div>
         </div>
@@ -3681,10 +4090,10 @@ function App() {
           <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ duration: 0.32, ease: 'easeOut' }} className="fixed right-0 top-0 z-[130] flex h-[100dvh] w-[min(88vw,24rem)] flex-col overflow-hidden border-l border-[#D8D8D4] bg-[#F7F7F5] p-5 sm:p-6 md:w-full">
             <div className="mb-6 flex items-center justify-between border-b border-[#D8D8D4] pb-4">
               <div>
-                <p className="nav-label text-[#8A8A86]">Your bag</p>
-                <h3 className="font-display text-4xl">{bagItemCount} {bagItemCount === 1 ? 'item' : 'items'}</h3>
+                <p className="nav-label text-[#8A8A86]">Bag Anda</p>
+                <h3 className="font-display text-4xl">{bagItemCount} item</h3>
               </div>
-              <button type="button" className="flex h-10 w-10 items-center justify-center border border-[#D8D8D4] bg-white" onClick={() => setCartOpen(false)}>
+              <button type="button" aria-label="Tutup bag" className="flex h-10 w-10 items-center justify-center border border-[#D8D8D4] bg-white focus-ring" onClick={() => setCartOpen(false)}>
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -3695,16 +4104,16 @@ function App() {
                   <ShoppingBag className="h-6 w-6" />
                 </div>
                 <div>
-                  <p className="font-display text-4xl">Your bag is empty</p>
-                  <p className="mt-2 text-sm text-[#8A8A86]">Curate a look from the latest collection.</p>
+                  <p className="font-display text-4xl">Bag Anda masih kosong</p>
+                  <p className="mt-2 text-sm text-[#8A8A86]">Lihat pilihan dari koleksi AUREVÉ.</p>
                 </div>
-                <button type="button" className="border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.26em] text-white" onClick={() => { setCartOpen(false); openCollection(); }}>
-                  Continue shopping
+                <button type="button" className="border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.26em] text-white focus-ring" onClick={() => { setCartOpen(false); openCollection(); }}>
+                  Lihat koleksi
                 </button>
               </div>
             ) : (
-              <div className="flex h-[calc(100%-90px)] flex-col justify-between">
-                <div className="space-y-4 overflow-y-auto pr-1">
+              <div className="flex min-h-0 flex-1 flex-col justify-between">
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
                   {bag.map((item) => (
                     <div key={`${item.id}-${item.size}`} className="flex gap-4 border-b border-[#D8D8D4] pb-4">
                       <div className="h-28 w-24 overflow-hidden border border-[#D8D8D4] bg-white">
@@ -3714,13 +4123,13 @@ function App() {
                         <div className="flex items-start justify-between gap-3">
                           <div>
                             <p className="text-sm font-medium">{item.name}</p>
-                            <p className="mt-1 text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Size {item.size}</p>
+                            <p className="mt-1 text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Ukuran {item.size}</p>
                           </div>
-                          <button type="button" className="text-[10px] uppercase tracking-[0.18em] text-[#686864] underline underline-offset-4 hover:text-black" aria-label={`Remove ${item.name} from bag`} onClick={() => setBag((current) => current.filter((bagItem) => !(bagItem.id === item.id && bagItem.size === item.size)))}>Remove</button>
+                          <button type="button" className="text-[10px] uppercase tracking-[0.18em] text-[#686864] underline underline-offset-4 hover:text-black focus-ring" aria-label={`Hapus ${item.name} dari bag`} onClick={() => setBag((current) => current.filter((bagItem) => !(bagItem.id === item.id && bagItem.size === item.size)))}>Hapus</button>
                         </div>
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2 border border-[#D8D8D4] bg-white">
-                            <button type="button" className="flex h-8 w-8 items-center justify-center" aria-label={`Decrease quantity of ${item.name}`} onClick={() => setBag((current) => current.flatMap((bagItem) => {
+                            <button type="button" className="flex h-8 w-8 items-center justify-center"                             aria-label={`Kurangi jumlah ${item.name}`} onClick={() => setBag((current) => current.flatMap((bagItem) => {
                               if (bagItem.id !== item.id || bagItem.size !== item.size) return [bagItem]
                               return bagItem.quantity > 1 ? [{ ...bagItem, quantity: bagItem.quantity - 1 }] : []
                             }))}>
@@ -3731,7 +4140,7 @@ function App() {
                               type="button"
                               className="flex h-8 w-8 items-center justify-center disabled:cursor-not-allowed disabled:opacity-30"
                               disabled={(productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size] ?? 0) <= item.quantity}
-                              aria-label={`Increase quantity of ${item.name}`}
+                              aria-label={`Tambah jumlah ${item.name}`}
                               onClick={() => setBag((current) => current.map((bagItem) => {
                                 if (bagItem.id !== item.id || bagItem.size !== item.size) return bagItem
                                 const available = productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size] ?? 0
@@ -3748,10 +4157,14 @@ function App() {
                   ))}
                 </div>
 
-                <div className="border-t border-[#D8D8D4] pt-4">
-                  <div className="mb-4 flex items-center justify-between text-sm"><span>Subtotal</span><span>{formatPrice(subtotal)}</span></div>
-                  <button type="button" className="w-full border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white" onClick={() => { setCartOpen(false); setCurrentView('checkout'); }}>
-                    Checkout
+                <div className="shrink-0 border-t border-[#D8D8D4] bg-[#F7F7F5] pb-[env(safe-area-inset-bottom)] pt-4">
+                  <div className="mb-3 flex items-center justify-between text-sm"><span>Subtotal</span><span>{formatPrice(subtotal)}</span></div>
+                  <div className="mb-4 flex items-center justify-between border-t border-[#D8D8D4] pt-3 text-base font-medium"><span>Total sementara</span><span>{formatPrice(subtotal)}</span></div>
+                  {remainingForFreeShipping > 0 && (
+                    <p className="mb-3 text-xs text-[#686864]">Belanja {formatPrice(remainingForFreeShipping)} lagi untuk mendapat gratis ongkir standar.</p>
+                  )}
+                  <button type="button" className="sticky bottom-0 w-full border border-black bg-black px-6 py-4 text-[10px] uppercase tracking-[0.24em] text-white focus-ring" onClick={() => { setCartOpen(false); setCurrentView('checkout'); }}>
+                    Lanjut ke checkout
                   </button>
                 </div>
               </div>

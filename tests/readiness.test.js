@@ -599,6 +599,74 @@ test('email verification, password reset, admin audit log, and database backup w
   assert.equal(audit.body.logs[0].action, 'updated')
   assert.equal(audit.body.logs[0].entityType, 'site_settings')
 
+  const auditFixtureDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  const insertAuditFixture = auditFixtureDatabase.prepare(`
+    INSERT INTO admin_audit_logs (actor_email, action, entity_type, entity_id, details)
+    VALUES ('admin@example.test', ?, ?, ?, ?)
+  `)
+  const olderOrderAuditId = Number(insertAuditFixture.run(
+    'status_changed',
+    'order',
+    'cursor-test-order',
+    JSON.stringify({ orderNumber: 'AUR-CURSOR-TEST', customerName: 'Cursor Test' }),
+  ).lastInsertRowid)
+  const olderOtherAuditId = Number(insertAuditFixture.run(
+    'cursor_fixture',
+    'site_settings',
+    'cursor-test-older',
+    '{}',
+  ).lastInsertRowid)
+  const newerOrderAuditId = Number(insertAuditFixture.run(
+    'status_changed',
+    'order',
+    'cursor-test-order',
+    JSON.stringify({ orderNumber: 'AUR-CURSOR-TEST', customerName: 'Cursor Test' }),
+  ).lastInsertRowid)
+  const newestOtherAuditId = Number(insertAuditFixture.run(
+    'cursor_fixture',
+    'site_settings',
+    'cursor-test-newest',
+    '{}',
+  ).lastInsertRowid)
+  auditFixtureDatabase.close()
+
+  const firstAuditPage = await request('/api/admin/audit-logs?limit=2', {
+    headers: { Cookie: adminCookie },
+  })
+  assert.equal(firstAuditPage.response.status, 200)
+  assert.equal(firstAuditPage.body.hasMore, true)
+  assert.equal(firstAuditPage.body.nextCursor, newerOrderAuditId)
+  assert.equal(firstAuditPage.body.logs.length, 3)
+  assert.ok(firstAuditPage.body.logs.some((log) => log.id === newestOtherAuditId))
+  assert.ok(firstAuditPage.body.logs.some((log) => log.id === olderOrderAuditId))
+  assert.equal(firstAuditPage.body.supplementalTruncated, false)
+
+  const secondAuditPage = await request(
+    `/api/admin/audit-logs?limit=2&before=${firstAuditPage.body.nextCursor}`,
+    { headers: { Cookie: adminCookie } },
+  )
+  assert.equal(secondAuditPage.response.status, 200)
+  assert.equal(secondAuditPage.body.hasMore, true)
+  assert.equal(secondAuditPage.body.nextCursor, olderOrderAuditId)
+  assert.equal(secondAuditPage.body.logs.length, 3)
+  assert.ok(secondAuditPage.body.logs.some((log) => log.id === olderOtherAuditId))
+  assert.ok(secondAuditPage.body.logs.some((log) => log.id === newerOrderAuditId))
+  const mergedAuditLogs = new Map(
+    [...firstAuditPage.body.logs, ...secondAuditPage.body.logs].map((log) => [String(log.id), log]),
+  )
+  assert.equal(mergedAuditLogs.size, 4)
+
+  for (const invalidCursor of ['0', '-1', 'not-an-integer']) {
+    const invalidAuditPage = await request(`/api/admin/audit-logs?before=${invalidCursor}`, {
+      headers: { Cookie: adminCookie },
+    })
+    assert.equal(invalidAuditPage.response.status, 400)
+  }
+  const invalidAuditLimit = await request('/api/admin/audit-logs?limit=101', {
+    headers: { Cookie: adminCookie },
+  })
+  assert.equal(invalidAuditLimit.response.status, 400)
+
   const initialInventory = await request('/api/admin/products', { headers: { Cookie: adminCookie } })
   const blazer = initialInventory.body.products.find((product) => product.id === 1)
   assert.equal(blazer.stockBySize.S, 0)
