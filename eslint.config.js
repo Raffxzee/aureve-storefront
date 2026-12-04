@@ -42,4 +42,10 @@ export default [
       globals: globals.node,
     },
   },
+  {
+    files: ['tests/e2e/**/*.js'],
+    languageOptions: {
+      globals: globals.node,
+    },
+  },
 ]

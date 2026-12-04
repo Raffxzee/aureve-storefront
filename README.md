@@ -6,6 +6,10 @@ AUREVÉ is a React storefront with a local Express API and SQLite persistence.
 
 Run `npm run dev` to start Vite and the API together. The API listens on port 3001; Vite proxies `/api` requests to it. The SQLite database is created at `data/aureve.sqlite` by default. Set `DATABASE_PATH` to use a different file, or `API_PORT` to change the API port.
 
+## End-to-end tests
+
+Install Chromium with `npx playwright install --with-deps chromium`. Run Mailpit locally on SMTP port 1025 and HTTP port 8025, then run `npm run test:e2e`. For example, start Mailpit with `docker run --rm --name aureve-e2e-mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d`. Set `E2E_MAILPIT_URL`, `E2E_MAILPIT_SMTP_HOST`, or `E2E_MAILPIT_SMTP_PORT` to use different loopback addresses or ports. The E2E harness creates a temporary SQLite database and random test-only account credentials; payment and shipping use local mocks.
+
 ## Docker
 
 Copy `.env.example` to `.env` and replace every example value before starting production containers. Run `docker compose up --build -d`; the frontend listens on port 8081 by default (`FRONTEND_PORT` changes the host port). Nginx proxies `/api` to the backend, and named Docker volumes persist SQLite data and backups across container recreation. The included Nginx configuration is HTTP-only; put a trusted HTTPS reverse proxy/load balancer in front of it and point `APP_BASE_URL` at that HTTPS origin. Direct HTTP use is for local development only. Keep `.env` private; it is excluded from Git and the Docker build context.
