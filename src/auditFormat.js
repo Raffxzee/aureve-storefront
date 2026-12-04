@@ -7,6 +7,7 @@ const auditActions = {
   delivery_email_sent: { label: 'Email pesanan sampai terkirim', tone: 'success', icon: 'Mail' },
   delivery_email_failed: { label: 'Email pesanan sampai gagal dikirim', tone: 'danger', icon: 'MailWarning' },
   shipping_status_changed: { label: 'Status pengiriman diperbarui', tone: 'neutral', icon: 'Truck' },
+  shipping_tracking_refreshed: { label: 'Riwayat pengiriman diperbarui', tone: 'neutral', icon: 'Truck' },
   shipping_tracking_failed: { label: 'Gagal memeriksa status pengiriman', tone: 'danger', icon: 'AlertTriangle' },
   shipment_tracking_updated: { label: 'Nomor resi diubah manual', tone: 'warning', icon: 'Truck' },
   stock_adjusted: { label: 'Stok disesuaikan', tone: 'neutral', icon: 'Boxes' },

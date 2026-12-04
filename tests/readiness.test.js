@@ -15,12 +15,15 @@ import process from 'node:process'
 import Database from 'better-sqlite3'
 import {
   getFallbackShippingRates,
+  getCourierCode,
   getMissingShippingConfigVariables,
-  getShipmentStatus,
+  getShipmentTracking,
   getShippingRates,
+  refreshShipmentTracking,
   mapBiteshipTrackingStatus,
   refreshPendingShipmentStatuses,
 } from '../server/shipping.js'
+import { formatTrackingEstimate, formatTrackingStatus } from '../src/trackingFormat.js'
 import { createDeliveredEmailSender } from '../server/shippingNotifications.js'
 import {
   getCheckoutShippingValidationErrors,
@@ -45,6 +48,15 @@ const smtpSockets = new Set()
 const shipmentRequestCounts = new Map()
 const shippingRateBodies = []
 const shipmentBodies = []
+const trackingRequestPaths = []
+
+test('tracking labels and delivery estimates are customer-readable', () => {
+  assert.equal(formatTrackingStatus('picked_up'), 'Dijemput kurir')
+  assert.equal(formatTrackingStatus('in_transit'), 'Dalam perjalanan')
+  assert.equal(formatTrackingStatus('unmapped'), 'Pembaruan pengiriman')
+  assert.equal(formatTrackingEstimate('3-6 days'), '3 sampai 6 hari')
+  assert.equal(formatTrackingEstimate('3-6 business days'), '3 sampai 6 hari kerja')
+})
 
 test('fallback shipping rates retain fixed services and complimentary standard threshold', () => {
   const belowThreshold = getFallbackShippingRates(7999999)
@@ -145,17 +157,27 @@ test('Biteship tracking responses map to internal delivery statuses', async () =
 
   let requestUrl = ''
   let requestMethod = ''
-  const status = await getShipmentStatus('tracking-123', {
+  const tracking = await getShipmentTracking('WB-123', 'jne', {
     config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
     fetchImpl: async (url, options) => {
       requestUrl = url
       requestMethod = options.method
-      return new Response(JSON.stringify({ success: true, status: 'inTransit' }))
+      return new Response(JSON.stringify({
+        status: 'inTransit',
+        history: [{ status: 'picked', note: 'Paket dijemput kurir', updated_at: '2026-03-01T10:00:00.000Z' }],
+      }))
     },
   })
-  assert.equal(requestUrl, 'https://shipping.invalid/v1/trackings/tracking-123')
+  assert.equal(requestUrl, 'https://shipping.invalid/v1/trackings/WB-123/couriers/jne')
   assert.equal(requestMethod, 'GET')
-  assert.equal(status, 'in_transit')
+  assert.equal(tracking.status, 'inTransit')
+  assert.deepEqual(tracking.history, [{
+    occurredAt: '2026-03-01T10:00:00.000Z',
+    status: 'picked_up',
+    note: 'Paket dijemput kurir',
+  }])
+  assert.equal(getCourierCode('jne:reg'), 'jne')
+  assert.equal(getCourierCode('SiCepat'), 'sicepat')
 })
 
 test('shipment tracking checks skip completed orders and isolate provider failures', async () => {
@@ -164,32 +186,45 @@ test('shipment tracking checks skip completed orders and isolate provider failur
     CREATE TABLE orders (
       id INTEGER PRIMARY KEY,
       order_number TEXT NOT NULL,
-      tracking_id TEXT,
       tracking_number TEXT,
+      courier_code TEXT,
+      shipping_rate_id TEXT,
+      shipping_carrier TEXT,
       shipping_status TEXT,
       shipping_status_updated_at TEXT,
-      shipping_last_checked_at TEXT
+      shipping_last_checked_at TEXT,
+      shipping_error TEXT
+    );
+    CREATE TABLE shipment_tracking_events (
+      id INTEGER PRIMARY KEY,
+      order_id INTEGER NOT NULL,
+      occurred_at TEXT NOT NULL,
+      status TEXT NOT NULL,
+      note TEXT NOT NULL,
+      event_key TEXT NOT NULL UNIQUE
     );
     INSERT INTO orders VALUES
-      (1, 'ERR', 'tracking-error', 'ERR-WAYBILL', NULL, NULL, NULL),
-      (2, 'DELIVERED', 'tracking-delivered', 'DELIVERED-WAYBILL', NULL, NULL, NULL),
-      (3, 'UNKNOWN', 'tracking-unknown', 'UNKNOWN-WAYBILL', 'in_transit', '2025-01-01T00:00:00.000Z', NULL),
-      (4, 'DONE', 'tracking-done', 'DONE-WAYBILL', 'delivered', '2025-01-01T00:00:00.000Z', NULL),
-      (5, 'RETURNED', 'tracking-returned', 'RETURNED-WAYBILL', 'returned', '2025-01-01T00:00:00.000Z', NULL),
-      (6, 'CANCELLED', 'tracking-cancelled', 'CANCELLED-WAYBILL', 'cancelled', '2025-01-01T00:00:00.000Z', NULL),
-      (7, 'NO_TRACKING_ID', NULL, 'NO-ID-WAYBILL', NULL, NULL, NULL);
+      (1, 'ERR', 'ERR-WAYBILL', 'jne', 'jne:reg', 'JNE', NULL, NULL, NULL, NULL),
+      (2, 'DELIVERED', 'DELIVERED-WAYBILL', 'jne', 'jne:reg', 'JNE', NULL, NULL, NULL, NULL),
+      (3, 'UNKNOWN', 'UNKNOWN-WAYBILL', 'jne', 'jne:reg', 'JNE', 'in_transit', '2025-01-01T00:00:00.000Z', NULL, NULL),
+      (4, 'DONE', 'DONE-WAYBILL', 'jne', 'jne:reg', 'JNE', 'delivered', '2025-01-01T00:00:00.000Z', NULL, NULL),
+      (5, 'RETURNED', 'RETURNED-WAYBILL', 'jne', 'jne:reg', 'JNE', 'returned', '2025-01-01T00:00:00.000Z', NULL, NULL),
+      (6, 'CANCELLED', 'CANCELLED-WAYBILL', 'jne', 'jne:reg', 'JNE', 'cancelled', '2025-01-01T00:00:00.000Z', NULL, NULL),
+      (7, 'NO_TRACKING_CODE', 'NO-CODE-WAYBILL', NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   `)
-  const requestedTrackingIds = []
+  const requestedTrackingPaths = []
   const reportedErrors = []
   const statusChanges = []
   const deliveredNotifications = []
   const now = Date.parse('2026-03-01T12:00:00.000Z')
   const fetchImpl = async (url) => {
-    const trackingId = url.split('/').at(-1)
-    requestedTrackingIds.push(trackingId)
-    if (trackingId === 'tracking-error') return new Response('{}', { status: 503 })
-    const status = trackingId === 'tracking-delivered' ? 'delivered' : 'unmapped-state'
-    return new Response(JSON.stringify({ success: true, status }))
+    requestedTrackingPaths.push(new URL(url).pathname)
+    if (url.includes('ERR-WAYBILL')) return new Response('{}', { status: 503 })
+    const status = url.includes('DELIVERED-WAYBILL') ? 'delivered' : 'unmapped-state'
+    return new Response(JSON.stringify({
+      status,
+      history: [{ status, note: 'Paket diperbarui', updated_at: new Date(now).toISOString() }],
+    }))
   }
   const firstRun = await refreshPendingShipmentStatuses(database, {
     config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
@@ -201,7 +236,11 @@ test('shipment tracking checks skip completed orders and isolate provider failur
     onError: (order) => reportedErrors.push(order.id),
   })
   assert.deepEqual(firstRun, { checked: 3, updated: 1 })
-  assert.deepEqual(requestedTrackingIds, ['tracking-error', 'tracking-delivered', 'tracking-unknown'])
+  assert.deepEqual(requestedTrackingPaths, [
+    '/v1/trackings/ERR-WAYBILL/couriers/jne',
+    '/v1/trackings/DELIVERED-WAYBILL/couriers/jne',
+    '/v1/trackings/UNKNOWN-WAYBILL/couriers/jne',
+  ])
   assert.deepEqual(reportedErrors, [1])
   assert.deepEqual(statusChanges, [[2, null, 'delivered']])
   assert.deepEqual(deliveredNotifications, [2])
@@ -213,6 +252,7 @@ test('shipment tracking checks skip completed orders and isolate provider failur
   `).all()
   assert.equal(trackedOrders[1].status, 'delivered')
   assert.equal(trackedOrders[1].statusUpdatedAt, new Date(now).toISOString())
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM shipment_tracking_events').get().count, 2)
   assert.equal(trackedOrders[2].status, 'in_transit')
   assert.equal(trackedOrders[2].statusUpdatedAt, '2025-01-01T00:00:00.000Z')
   assert.equal(trackedOrders[2].lastCheckedAt, new Date(now).toISOString())
@@ -228,6 +268,63 @@ test('shipment tracking checks skip completed orders and isolate provider failur
   assert.deepEqual(secondRun, { checked: 0, updated: 0 })
   assert.deepEqual(deliveredNotifications, [2])
   assert.deepEqual(statusChanges, [[2, null, 'delivered']])
+  database.close()
+})
+
+test('tracking event inserts are idempotent and invalid provider data preserves saved history', async () => {
+  const database = new Database(':memory:')
+  database.exec(`
+    CREATE TABLE orders (
+      id INTEGER PRIMARY KEY,
+      tracking_number TEXT,
+      courier_code TEXT,
+      shipping_rate_id TEXT,
+      shipping_carrier TEXT,
+      shipping_status TEXT,
+      shipping_status_updated_at TEXT,
+      shipping_last_checked_at TEXT,
+      shipping_error TEXT
+    );
+    INSERT INTO orders VALUES (1, 'WB-1', 'jne', 'jne:reg', 'JNE', 'in_transit', '2026-03-01T10:00:00.000Z', NULL, NULL);
+    CREATE TABLE shipment_tracking_events (
+      id INTEGER PRIMARY KEY,
+      order_id INTEGER NOT NULL,
+      occurred_at TEXT NOT NULL,
+      status TEXT NOT NULL,
+      note TEXT NOT NULL,
+      event_key TEXT NOT NULL UNIQUE
+    );
+    INSERT INTO shipment_tracking_events VALUES
+      (1, 1, '2026-03-01T10:00:00.000Z', 'in_transit', 'Paket bergerak', 'existing-event');
+  `)
+  const order = { id: 1, waybill: 'WB-1', courierCode: 'jne', shippingStatus: 'in_transit' }
+  const options = {
+    config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      status: 'inTransit',
+      history: [{ status: 'in_transit', note: 'Paket bergerak', updated_at: '2026-03-01T10:00:00.000Z' }],
+    })),
+  }
+  const first = await refreshShipmentTracking(database, order, options)
+  const second = await refreshShipmentTracking(database, order, options)
+  assert.equal(first.inserted, 1)
+  assert.equal(second.inserted, 0)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM shipment_tracking_events').get().count, 2)
+
+  const invalid = await refreshShipmentTracking(database, order, {
+    ...options,
+    fetchImpl: async () => new Response(JSON.stringify({ status: 'delivered', history: 'invalid' })),
+  })
+  assert.equal(invalid.success, false)
+  assert.equal(database.prepare('SELECT shipping_status FROM orders WHERE id = 1').get().shipping_status, 'in_transit')
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM shipment_tracking_events').get().count, 2)
+
+  const timedOut = await refreshShipmentTracking(database, order, {
+    ...options,
+    fetchImpl: async () => { throw new DOMException('timeout', 'TimeoutError') },
+  })
+  assert.equal(timedOut.success, false)
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM shipment_tracking_events').get().count, 2)
   database.close()
 })
 
@@ -404,6 +501,27 @@ before(async () => {
         }))
         return
       }
+      if (/^\/v1\/trackings\/[^/]+\/couriers\/[^/]+$/.test(request.url)) {
+        trackingRequestPaths.push(request.url)
+        response.end(JSON.stringify({
+          status: 'inTransit',
+          courier: { company: 'JNE', driver_phone: '+628111222333' },
+          destination: {
+            contact_name: 'Receiver Private Name',
+            contact_phone: '+628111222333',
+            address: '99 Secret Road',
+          },
+          history: [{
+            status: 'inTransit',
+            note: 'Paket bergerak menuju tujuan',
+            updated_at: '2026-12-04T02:00:00.000Z',
+            contact_name: 'Receiver Private Name',
+            contact_phone: '+628111222333',
+            address: '99 Secret Road',
+          }],
+        }))
+        return
+      }
       response.statusCode = 404
       response.end(JSON.stringify({ success: false }))
     })
@@ -430,6 +548,7 @@ before(async () => {
       MIDTRANS_SIGNATURE_SECRET_KEY: midtransTestSignatureSecret,
       MIDTRANS_IS_PRODUCTION: 'false',
       SHIPPING_PROVIDER: 'biteship',
+      SHIPPING_API_KEY: 'readiness-only-biteship-fixture',
       SHIPPING_BASE_URL: shippingBaseUrl,
       SHIPPING_ORIGIN_CONTACT_NAME: 'Readiness Warehouse',
       SHIPPING_ORIGIN_CONTACT_PHONE: '+62 812 3456 7890',
@@ -437,6 +556,7 @@ before(async () => {
       SHIPPING_ORIGIN_CITY: 'Jakarta',
       SHIPPING_ORIGIN_DISTRICT: 'Menteng',
       SHIPPING_ORIGIN_POSTAL_CODE: '54321',
+      SHIPPING_TRACKING_CACHE_MINUTES: '10',
       DATABASE_PATH: resolve(testDirectory, 'app.sqlite'),
       API_PORT: String(port),
     },
@@ -983,14 +1103,14 @@ test('email verification, password reset, admin audit log, and database backup w
     const failedLogin = await request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password: 'incorrect-password' }),
+      body: JSON.stringify({ email: 'rate-limit@example.test', password: 'incorrect-password' }),
     })
     assert.equal(failedLogin.response.status, 401)
   }
   const limitedLogin = await request('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password: 'incorrect-password' }),
+    body: JSON.stringify({ email: 'rate-limit@example.test', password: 'incorrect-password' }),
   })
   assert.equal(limitedLogin.response.status, 429)
 
@@ -1445,6 +1565,83 @@ test('admin inventory edits detect concurrent modifications (optimistic concurre
   assert.equal(currentStock.XS, admin2Read.XS + 5)
 })
 
+test('customer and admin tracking endpoints keep Biteship recipient data private and cache by order', async () => {
+  assert.ok(sharedAdminCookie)
+  const guestToken = randomBytes(32).toString('hex')
+  const tokenHash = createHash('sha256').update(guestToken).digest('hex')
+  const database = new Database(resolve(testDirectory, 'app.sqlite'))
+  const inserted = database.prepare(`
+    INSERT INTO orders (
+      order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
+      shipping_carrier, shipping_service, shipping_rate_id, courier_code, shipping_estimate,
+      tracking_number, tracking_url, payment_method, payment_status, order_status_token_hash
+    ) VALUES (?, NULL, 6720000, 0, 6720000, 'carrier', ?, 'JNE', 'Regular', 'jne:reg', 'jne',
+      '3-6 days', 'WB-PRIVACY-1', 'https://track.biteship.com/', 'midtrans', 'paid', ?)
+  `).run(
+    'AUR-TRACKING-PRIVACY',
+    JSON.stringify({
+      name: 'Checkout Customer',
+      email: 'checkout@example.test',
+      phone: '+6281234500000',
+      address: 'Checkout Street',
+      district: 'Menteng',
+      city: 'Jakarta',
+      province: 'DKI Jakarta',
+      postalCode: '12345',
+      country: 'Indonesia',
+    }),
+    tokenHash,
+  )
+  const orderId = Number(inserted.lastInsertRowid)
+  database.close()
+
+  const missingToken = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking')
+  assert.equal(missingToken.response.status, 401)
+
+  const before = trackingRequestPaths.length
+  const customerTracking = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking', {
+    headers: { Authorization: `Bearer ${guestToken}` },
+  })
+  assert.equal(customerTracking.response.status, 200)
+  assert.equal(customerTracking.body.tracking.label, 'Dalam perjalanan')
+  assert.equal(customerTracking.body.tracking.events.length, 1)
+  assert.equal(customerTracking.body.tracking.estimatedDelivery, '3-6 days')
+  assert.equal(trackingRequestPaths.length, before + 1)
+
+  const cachedTracking = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking', {
+    headers: { Authorization: `Bearer ${guestToken}` },
+  })
+  assert.equal(cachedTracking.response.status, 200)
+  assert.equal(trackingRequestPaths.length, before + 1)
+
+  const adminRefresh = await request(`/api/admin/orders/${orderId}/tracking/refresh`, {
+    method: 'POST',
+    headers: { Cookie: sharedAdminCookie },
+    body: '{}',
+  })
+  assert.equal(adminRefresh.response.status, 200)
+  assert.equal(adminRefresh.body.refreshed, true)
+  assert.equal(trackingRequestPaths.length, before + 2)
+
+  const trackingPayload = JSON.stringify([customerTracking.body, cachedTracking.body, adminRefresh.body])
+  for (const privateValue of [
+    'Receiver Private Name',
+    '+628111222333',
+    '99 Secret Road',
+    'driver_phone',
+    'readiness-only-biteship-fixture',
+  ]) {
+    assert.equal(trackingPayload.includes(privateValue), false)
+  }
+  const saved = new Database(resolve(testDirectory, 'app.sqlite'))
+  assert.equal(saved.prepare('SELECT COUNT(*) AS count FROM shipment_tracking_events WHERE order_id = ?').get(orderId).count, 1)
+  assert.equal(saved.prepare(`
+    SELECT COUNT(*) AS count FROM admin_audit_logs
+    WHERE entity_id = ? AND action = 'shipping_tracking_refreshed'
+  `).get(String(orderId)).count, 1)
+  saved.close()
+})
+
 test('production refuses to start without required deployment secrets before opening the database', () => {
   const databasePath = resolve(testDirectory, 'must-not-be-created.sqlite')
   const result = spawnSync(process.execPath, ['server/index.js'], {
@@ -1469,7 +1666,9 @@ test('production refuses to start without required deployment secrets before ope
     encoding: 'utf8',
   })
   assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /Production requires valid admin credentials/)
+  assert.match(result.stderr, /APP_BASE_URL/)
+  assert.match(result.stderr, /ADMIN_PASSWORD/)
+  assert.equal(result.stderr.includes('CHANGE_ME'), false)
   assert.equal(existsSync(databasePath), false)
 })
 
@@ -1497,6 +1696,118 @@ test('production refuses known demo and placeholder deployment values', () => {
     encoding: 'utf8',
   })
   assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /demo or example values/)
+  assert.match(result.stderr, /ADMIN_EMAIL/)
+  assert.match(result.stderr, /ADMIN_PASSWORD/)
   assert.equal(existsSync(databasePath), false)
+})
+
+test('production API limits request bodies, hides powered-by, and uses secure lax admin cookies', async () => {
+  const databasePath = resolve(testDirectory, 'production-security.sqlite')
+  const port = await getAvailablePort()
+  const productionUrl = `http://127.0.0.1:${port}`
+  const processEnvironment = {
+    ...process.env,
+    NODE_ENV: 'production',
+    DATABASE_PATH: databasePath,
+    API_PORT: String(port),
+    ADMIN_EMAIL: 'admin@aureve.test',
+    ADMIN_PASSWORD: 'StrongAdminPassword_2026',
+    APP_BASE_URL: 'https://store.aureve.test',
+    SMTP_HOST: 'smtp.aureve.test',
+    SMTP_PORT: '587',
+    SMTP_USER: 'mailer',
+    SMTP_PASSWORD: 'mail-secret',
+    MAIL_FROM: 'AUREVE <no-reply@aureve.test>',
+    MIDTRANS_SERVER_KEY: 'SB-sandbox-fixture',
+    MIDTRANS_SIGNATURE_SECRET_KEY: 'signature-secret-fixture',
+    MIDTRANS_IS_PRODUCTION: 'false',
+    SHIPPING_PROVIDER: 'none',
+    SHIPPING_API_KEY: '',
+    TRUST_PROXY_HOPS: '1',
+  }
+  const productionProcess = spawn(process.execPath, ['server/index.js'], {
+    cwd: projectDirectory,
+    env: processEnvironment,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let output = ''
+  productionProcess.stdout.on('data', (chunk) => { output += chunk.toString() })
+  productionProcess.stderr.on('data', (chunk) => { output += chunk.toString() })
+
+  try {
+    let healthy = false
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (productionProcess.exitCode !== null) break
+      try {
+        const response = await fetch(`${productionUrl}/api/health`)
+        if (response.ok) {
+          healthy = true
+          assert.deepEqual(await response.json(), { status: 'ok' })
+          assert.equal(response.headers.get('x-powered-by'), null)
+          break
+        }
+      } catch {
+        await delay(50)
+      }
+    }
+    assert.equal(healthy, true, `Production API did not start:\n${output}`)
+
+    const malformed = await fetch(`${productionUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{',
+    })
+    assert.equal(malformed.status, 400)
+    const malformedBody = await malformed.json()
+    assert.deepEqual(Object.keys(malformedBody).sort(), ['code', 'error'])
+    assert.equal(JSON.stringify(malformedBody).includes('SyntaxError'), false)
+
+    const oversized = await fetch(`${productionUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'a'.repeat(110000) }),
+    })
+    assert.equal(oversized.status, 413)
+    assert.deepEqual(Object.keys(await oversized.json()).sort(), ['code', 'error'])
+
+    const invalidLoginField = await fetch(`${productionUrl}/api/admin/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@aureve.test', password: 12345 }),
+    })
+    assert.equal(invalidLoginField.status, 400)
+
+    const login = await fetch(`${productionUrl}/api/admin/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@aureve.test', password: 'StrongAdminPassword_2026' }),
+    })
+    assert.equal(login.status, 200)
+    const setCookie = login.headers.get('set-cookie')
+    assert.match(setCookie, /HttpOnly/i)
+    assert.match(setCookie, /Secure/i)
+    assert.match(setCookie, /SameSite=Lax/i)
+    const adminCookie = setCookie.split(';', 1)[0]
+    const sessionToken = adminCookie.split('=')[1]
+    const sessionDatabase = new Database(databasePath)
+    assert.equal(sessionDatabase.prepare('SELECT COUNT(*) AS count FROM sessions WHERE token_hash = ?')
+      .get(createHash('sha256').update(sessionToken).digest('hex')).count, 1)
+    sessionDatabase.close()
+
+    const logout = await fetch(`${productionUrl}/api/admin/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    })
+    assert.equal(logout.status, 200)
+    const afterLogoutDatabase = new Database(databasePath)
+    assert.equal(afterLogoutDatabase.prepare('SELECT COUNT(*) AS count FROM sessions WHERE token_hash = ?')
+      .get(createHash('sha256').update(sessionToken).digest('hex')).count, 0)
+    afterLogoutDatabase.close()
+  } finally {
+    productionProcess.kill('SIGTERM')
+    await new Promise((resolveExit) => {
+      if (productionProcess.exitCode !== null) return resolveExit()
+      productionProcess.once('exit', resolveExit)
+    })
+  }
 })

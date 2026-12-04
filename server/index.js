@@ -13,14 +13,17 @@ import nodemailer from 'nodemailer'
 import {
   mapMidtransTransactionStatus,
   parseMidtransGrossAmount,
-  validateMidtransServerKey,
   verifyMidtransSignature,
 } from './midtrans.js'
+import { assertProductionConfig } from './productionConfig.js'
 import {
   createShipment,
   getFallbackShippingRates,
   getMissingShippingConfigVariables,
+  getCourierCode,
   getShippingRates,
+  getShipmentStatusLabel,
+  refreshShipmentTracking,
   refreshPendingShipmentStatuses,
 } from './shipping.js'
 import { createDeliveredEmailSender } from './shippingNotifications.js'
@@ -51,6 +54,10 @@ const configuredTrackingInterval = Number(process.env.SHIPPING_TRACKING_INTERVAL
 const shippingTrackingIntervalMinutes = Number.isFinite(configuredTrackingInterval)
   ? Math.max(5, Math.floor(configuredTrackingInterval))
   : 30
+const configuredTrackingCache = Number(process.env.SHIPPING_TRACKING_CACHE_MINUTES || 10)
+const shippingTrackingCacheMinutes = Number.isFinite(configuredTrackingCache)
+  ? Math.max(1, Math.floor(configuredTrackingCache))
+  : 10
 const shippingConfig = {
   apiKey: process.env.SHIPPING_API_KEY?.trim() || '',
   baseUrl: process.env.SHIPPING_BASE_URL?.trim() || '',
@@ -76,50 +83,10 @@ if (shippingProvider === 'biteship') {
 }
 const orderReservationMinutes = Number(process.env.ORDER_RESERVATION_MINUTES || 45)
 const dummyPasswordHash = bcrypt.hashSync('aureve-invalid-password', 12)
-validateMidtransServerKey(midtransServerKey, midtransIsProduction)
 if (!['biteship', 'komerce', 'none'].includes(shippingProvider)) {
   throw new Error('SHIPPING_PROVIDER must be biteship, komerce, or none.')
 }
-const appBaseUrlIsHttps = (() => {
-  try {
-    return new URL(appBaseUrl).protocol === 'https:'
-  } catch {
-    return false
-  }
-})()
-if (production && (
-  !smtpHost || !Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535
-  || !smtpUser || !smtpPassword || !mailFrom || !appBaseUrlIsHttps
-  || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail) || adminPassword.length < 12
-)) {
-  throw new Error('Production requires valid admin credentials, SMTP credentials, MAIL_FROM, and an HTTPS APP_BASE_URL.')
-}
-const knownDemoAdminPassword = 'AureveDemo2026!'
-const isExampleHostname = (value) => {
-  try {
-    const hostname = new URL(value).hostname
-    return hostname === 'example.com' || hostname.endsWith('.example.com') || hostname.endsWith('.local')
-  } catch {
-    return true
-  }
-}
-const mailFromAddress = mailFrom?.match(/<([^>]+)>/)?.[1] || mailFrom || ''
-const isExampleEmail = (value) => {
-  const domain = value.split('@')[1]?.toLowerCase() || ''
-  return !domain || domain === 'example.com' || domain.endsWith('.example.com') || domain.endsWith('.local')
-}
-if (production && (
-  adminPassword === knownDemoAdminPassword
-  || adminPassword.includes('CHANGE_ME')
-  || adminEmail.endsWith('.local')
-  || adminEmail.endsWith('@example.com')
-  || adminEmail.includes('@example.')
-  || isExampleHostname(appBaseUrl)
-  || isExampleHostname(`https://${smtpHost}`)
-  || isExampleEmail(mailFromAddress)
-)) {
-  throw new Error('Production credentials and service URLs must not use demo or example values.')
-}
+assertProductionConfig(process.env)
 const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || (production ? 1 : 0))
 if (!Number.isInteger(trustProxyHops) || trustProxyHops < 0 || trustProxyHops > 5) {
   throw new Error('TRUST_PROXY_HOPS must be a whole number between 0 and 5.')
@@ -185,6 +152,8 @@ database.exec(`
     shipping_carrier TEXT,
     shipping_service TEXT,
     shipping_rate_id TEXT,
+    courier_code TEXT,
+    shipping_estimate TEXT,
     shipping_booking_started_at INTEGER,
     tracking_number TEXT,
     tracking_url TEXT,
@@ -362,6 +331,8 @@ if (!orderColumns.some((column) => column.name === 'midtrans_redirect_url')) {
 for (const [column, definition] of [
   ['shipping_service', 'TEXT'],
   ['shipping_rate_id', 'TEXT'],
+  ['courier_code', 'TEXT'],
+  ['shipping_estimate', 'TEXT'],
   ['shipping_booking_started_at', 'INTEGER'],
   ['order_status_token_hash', 'TEXT'],
 ]) {
@@ -441,6 +412,27 @@ for (const [column, definition] of [
   if (!database.pragma('table_info(orders)').some((existing) => existing.name === column)) {
     database.exec(`ALTER TABLE orders ADD COLUMN ${column} ${definition}`)
   }
+}
+database.exec(`
+  CREATE TABLE IF NOT EXISTS shipment_tracking_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    occurred_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    event_key TEXT NOT NULL UNIQUE
+  );
+  CREATE INDEX IF NOT EXISTS shipment_tracking_events_order_time_idx
+    ON shipment_tracking_events(order_id, occurred_at DESC, id DESC);
+`)
+const ordersMissingCourier = database.prepare(`
+  SELECT id, shipping_carrier AS shippingCarrier, shipping_rate_id AS shippingRateId
+  FROM orders WHERE courier_code IS NULL OR courier_code = ''
+`).all()
+const updateCourierCode = database.prepare('UPDATE orders SET courier_code = ? WHERE id = ?')
+for (const order of ordersMissingCourier) {
+  const courierCode = getCourierCode(order.shippingRateId) || getCourierCode(order.shippingCarrier)
+  if (courierCode) updateCourierCode.run(courierCode, order.id)
 }
 database.exec(`
   CREATE INDEX IF NOT EXISTS orders_reservation_expiry_idx
@@ -544,7 +536,27 @@ const mailTransport = smtpHost
   })
   : null
 app.set('trust proxy', trustProxyHops)
-app.use(express.json({ limit: '32kb' }))
+app.disable('x-powered-by')
+app.use(express.json({ limit: '100kb' }))
+app.use((request, response, next) => {
+  if (request.body !== undefined
+  && (!request.body || typeof request.body !== 'object' || Array.isArray(request.body))) {
+  const error = new Error('Request body must be a JSON object.')
+  error.status = 400
+  return next(error)
+  }
+  const pending = [request.body]
+  while (pending.length) {
+  const value = pending.pop()
+  if (typeof value === 'string' && value.length > 20000) {
+    const error = new Error('A text field exceeds the maximum length of 20000 characters.')
+    error.status = 400
+    return next(error)
+  }
+  if (value && typeof value === 'object') pending.push(...Object.values(value))
+  }
+  next()
+})
 app.use(cookieParser())
 app.use((request, response, next) => {
   response.setHeader('X-Content-Type-Options', 'nosniff')
@@ -579,12 +591,34 @@ const adminLoginLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many admin sign-in attempts. Try again later.' },
 })
+const adminLoginEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  keyGenerator: (request) => typeof request.body?.email === 'string'
+    ? request.body.email.trim().toLowerCase()
+    : '',
+  message: { error: 'Too many admin sign-in attempts for this email. Try again later.' },
+})
 const customerAuthLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many sign-in attempts. Try again later.' },
+})
+const customerLoginEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  keyGenerator: (request) => typeof request.body?.email === 'string'
+    ? request.body.email.trim().toLowerCase()
+    : '',
+  message: { error: 'Too many sign-in attempts for this email. Try again later.' },
 })
 const registrationLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
@@ -651,8 +685,8 @@ function issueSession(response, userId, cookieName = sessionCookie) {
     .run(hashToken(token), userId, expiresAt)
   response.cookie(cookieName, token, {
     httpOnly: true,
-    sameSite: isAdmin ? 'strict' : 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    sameSite: production ? 'lax' : isAdmin ? 'strict' : 'lax',
+    secure: production,
     maxAge: duration,
     path: '/',
   })
@@ -740,6 +774,67 @@ const recordAdminAudit = (request, action, entityType, entityId = null, details 
     INSERT INTO admin_audit_logs (actor_email, action, entity_type, entity_id, details)
     VALUES (?, ?, ?, ?, ?)
   `).run(request.user.email, action, entityType, entityId === null ? null : String(entityId), JSON.stringify(auditDetails))
+}
+
+const trackingRefreshesInFlight = new Map()
+async function refreshOrderTracking(order) {
+  const existingRefresh = trackingRefreshesInFlight.get(order.id)
+  if (existingRefresh) return existingRefresh
+  const refresh = refreshShipmentTracking(database, order, { config: shippingConfig })
+  trackingRefreshesInFlight.set(order.id, refresh)
+  try {
+    const result = await refresh
+    if (!result.success) {
+      console.error('Biteship tracking request failed.', {
+        orderId: order.id,
+        endpoint: result.error.endpoint || 'tracking configuration',
+        httpStatus: result.error.httpStatus ?? result.error.status ?? null,
+      })
+    }
+    return result
+  } finally {
+    if (trackingRefreshesInFlight.get(order.id) === refresh) trackingRefreshesInFlight.delete(order.id)
+  }
+}
+
+function getTrackingEvents(orderId) {
+  return database.prepare(`
+    SELECT occurred_at AS occurredAt, status, note
+    FROM shipment_tracking_events
+    WHERE order_id = ?
+    ORDER BY occurred_at DESC, id DESC
+  `).all(orderId).map((event) => ({
+    occurredAt: event.occurredAt,
+    label: getShipmentStatusLabel(event.status),
+    note: event.note,
+  }))
+}
+
+function getTrackingResponse(order, providerUnavailable = false) {
+  const events = getTrackingEvents(order.id)
+  const status = order.shippingStatus || 'unknown'
+  return {
+    currentStatus: status,
+    label: getShipmentStatusLabel(status),
+    updatedAt: order.shippingStatusUpdatedAt || events[0]?.occurredAt || null,
+    events,
+    estimatedDelivery: order.shippingEstimate || null,
+    providerUnavailable,
+  }
+}
+
+function getOrderForTracking(orderNumber) {
+  return database.prepare(`
+    SELECT id, order_number AS orderNumber, user_id AS userId,
+      order_status_token_hash AS orderStatusTokenHash,
+      payment_method AS paymentMethod, tracking_number AS waybill,
+      courier_code AS courierCode, shipping_rate_id AS shippingRateId,
+      shipping_carrier AS shippingCarrier, shipping_status AS shippingStatus,
+      shipping_status_updated_at AS shippingStatusUpdatedAt,
+      shipping_last_checked_at AS shippingLastCheckedAt,
+      shipping_estimate AS shippingEstimate
+    FROM orders WHERE order_number = ?
+  `).get(orderNumber)
 }
 
 const shipmentEmailInProgress = new Set()
@@ -1435,8 +1530,8 @@ app.get('/api/auth/me', (request, response) => {
 app.post('/api/auth/register', registrationLimiter, async (request, response, next) => {
   try {
     const name = typeof request.body.name === 'string' ? request.body.name.trim() : ''
-    const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : ''
-    const password = typeof request.body.password === 'string' ? request.body.password : ''
+    const email = request.body.email.trim().toLowerCase()
+    const password = request.body.password
     if (name.length < 2 || name.length > 80) return response.status(400).json({ error: 'Enter a name between 2 and 80 characters.' })
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return response.status(400).json({ error: 'Enter a valid email address.' })
     if (password.length < 8 || password.length > 128 || Buffer.byteLength(password, 'utf8') > 72) {
@@ -1483,7 +1578,9 @@ app.post('/api/auth/verify-email', emailActionLimiter, (request, response) => {
 })
 
 app.post('/api/auth/resend-verification', emailActionLimiter, (request, response) => {
-  const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : ''
+  const email = typeof request.body.email === 'string' && request.body.email.length <= 254
+    ? request.body.email.trim().toLowerCase()
+    : ''
   const user = database.prepare(`
     SELECT id, email FROM users WHERE email = ? AND role = 'customer' AND email_verified_at IS NULL
   `).get(email)
@@ -1499,10 +1596,16 @@ app.post('/api/auth/resend-verification', emailActionLimiter, (request, response
   response.json({ message: 'If the account needs verification, an email has been sent.' })
 })
 
-app.post('/api/auth/login', customerAuthLimiter, async (request, response, next) => {
+app.post('/api/auth/login', customerAuthLimiter, customerLoginEmailLimiter, async (request, response, next) => {
   try {
-    const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : ''
-    const password = typeof request.body.password === 'string' ? request.body.password : ''
+    if (typeof request.body.email !== 'string' || typeof request.body.password !== 'string') {
+      return response.status(400).json({ error: 'Enter a valid email address and password.' })
+    }
+    const email = request.body.email.trim().toLowerCase()
+    const password = request.body.password
+    if (email.length > 254 || password.length > 128 || Buffer.byteLength(password, 'utf8') > 72) {
+      return response.status(400).json({ error: 'Enter a valid email address and password.' })
+    }
     const user = database.prepare('SELECT id, name, email, password_hash, role, email_verified_at FROM users WHERE email = ?').get(email)
     const passwordHash = user?.role === 'customer' ? user.password_hash : dummyPasswordHash
     if (!(await bcrypt.compare(password, passwordHash))) {
@@ -1520,7 +1623,9 @@ app.post('/api/auth/login', customerAuthLimiter, async (request, response, next)
 })
 
 app.post('/api/auth/forgot-password', emailActionLimiter, (request, response) => {
-  const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : ''
+  const email = typeof request.body.email === 'string' && request.body.email.length <= 254
+    ? request.body.email.trim().toLowerCase()
+    : ''
   const user = database.prepare(`
     SELECT id, email FROM users WHERE email = ? AND role = 'customer'
   `).get(email)
@@ -1564,10 +1669,16 @@ app.post('/api/auth/reset-password', emailActionLimiter, async (request, respons
   }
 })
 
-app.post('/api/admin/auth/login', adminLoginLimiter, async (request, response, next) => {
+app.post('/api/admin/auth/login', adminLoginLimiter, adminLoginEmailLimiter, async (request, response, next) => {
   try {
+    if (typeof request.body.email !== 'string' || typeof request.body.password !== 'string') {
+      return response.status(400).json({ error: 'Enter a valid email address and password.' })
+    }
     const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : ''
     const password = typeof request.body.password === 'string' ? request.body.password : ''
+    if (email.length > 254 || password.length > 128 || Buffer.byteLength(password, 'utf8') > 72) {
+      return response.status(400).json({ error: 'Enter a valid email address and password.' })
+    }
     const user = database.prepare('SELECT id, name, email, password_hash, role FROM users WHERE email = ?').get(email)
     const passwordHash = user?.role === 'admin' ? user.password_hash : dummyPasswordHash
     if (!(await bcrypt.compare(password, passwordHash))) {
@@ -1584,14 +1695,14 @@ app.post('/api/admin/auth/login', adminLoginLimiter, async (request, response, n
 app.post('/api/auth/logout', (request, response) => {
   const token = request.cookies[sessionCookie]
   if (token) database.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token))
-  response.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' })
+  response.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: production, path: '/' })
   response.json({ success: true })
 })
 
 app.post('/api/admin/auth/logout', (request, response) => {
   const token = request.cookies[adminSessionCookie]
   if (token) database.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token))
-  response.clearCookie(adminSessionCookie, { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/' })
+  response.clearCookie(adminSessionCookie, { httpOnly: true, sameSite: production ? 'lax' : 'strict', secure: production, path: '/' })
   response.json({ success: true })
 })
 
@@ -1675,6 +1786,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
       orders.currency_code AS currencyCode, orders.payment_status AS paymentStatus,
       orders.shipping_method AS shippingMethod, orders.shipping_carrier AS shippingCarrier,
       orders.shipping_service AS shippingService, orders.payment_method AS paymentMethod,
+      orders.shipping_estimate AS shippingEstimate,
       orders.midtrans_redirect_url AS midtransRedirectUrl,
       checkout_idempotency.request_fingerprint AS requestFingerprint
     FROM checkout_idempotency JOIN orders ON orders.id = checkout_idempotency.order_id
@@ -1705,6 +1817,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
         shippingMethod: existing.shippingMethod,
         shippingCarrier: existing.shippingCarrier,
         shippingService: existing.shippingService,
+        shippingEstimate: existing.shippingEstimate,
       },
       remainingStock,
       payment: existing.paymentMethod === 'midtrans'
@@ -1793,6 +1906,8 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
   }
   const shippingCarrier = selectedRate.courier
   const shippingService = selectedRate.service
+  const courierCode = getCourierCode(shippingRateId) || getCourierCode(shippingCarrier)
+  const shippingEstimate = selectedRate.etd || null
   const orderShippingMethod = shippingProvider === 'none' ? shippingRateId : 'carrier'
   const orderNumber = `AUR-${randomBytes(paymentMethod === 'midtrans' ? 16 : 4).toString('hex').toUpperCase()}`
   const createOrder = database.transaction(() => {
@@ -1823,10 +1938,10 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
     const result = database.prepare(`
       INSERT INTO orders (
         order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
-        shipping_carrier, shipping_service, shipping_rate_id, payment_method, payment_status,
+        shipping_carrier, shipping_service, shipping_rate_id, courier_code, shipping_estimate, payment_method, payment_status,
         midtrans_order_id, midtrans_gross_amount, order_status_token_hash,
         reservation_expires_at, checkout_ip, customer_email, currency_code
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IDR')
     `).run(
       orderNumber,
       checkoutUser?.id ?? null,
@@ -1838,6 +1953,8 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
       shippingCarrier,
       shippingService,
       shippingRateId,
+      courierCode || null,
+      shippingEstimate,
       paymentMethod,
       initialPaymentStatus,
       midtransOrderId,
@@ -1883,6 +2000,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
         shippingCarrier,
         shippingService,
         shippingRateId,
+        shippingEstimate,
         reservationExpiresAt,
       },
       remainingStock,
@@ -1960,6 +2078,7 @@ app.get('/api/orders', requireUser, (request, response) => {
     SELECT id, order_number AS orderNumber, subtotal, shipping, total, currency_code AS currencyCode, shipping_method AS shippingMethod,
       payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
       shipping_carrier AS shippingCarrier, shipping_service AS shippingService,
+      shipping_estimate AS shippingEstimate,
       tracking_number AS trackingNumber, tracking_url AS trackingUrl,
       shipping_status AS shippingStatus, shipping_status_updated_at AS shippingStatusUpdatedAt,
       shipping_last_checked_at AS shippingLastCheckedAt,
@@ -1972,6 +2091,48 @@ app.get('/api/orders', requireUser, (request, response) => {
   `)
   response.json({ orders: orders.map((order) => ({ ...order, items: getItems.all(order.id) })) })
 })
+
+app.get('/api/orders/:orderNumber/tracking', asyncRoute(async (request, response) => {
+  const orderNumber = typeof request.params.orderNumber === 'string' ? request.params.orderNumber.trim() : ''
+  if (!orderNumber || orderNumber.length > 64) return response.status(404).json({ error: 'Pesanan tidak ditemukan.' })
+
+  const sessionToken = request.cookies[sessionCookie]
+  const sessionUser = sessionToken ? getUserForSession.get(hashToken(sessionToken), Date.now()) : null
+  let order
+  if (sessionUser) {
+    if (sessionUser.role !== 'customer') return response.status(403).json({ error: 'Akses pelacakan tidak tersedia.' })
+    order = getOrderForTracking(orderNumber)
+    if (!order || order.userId !== sessionUser.id) return response.status(404).json({ error: 'Pesanan tidak ditemukan.' })
+  } else {
+    const bearer = request.get('Authorization') || ''
+    const token = bearer.match(/^Bearer ([a-f0-9]{64})$/i)?.[1]
+    if (!token) return response.status(401).json({ error: 'Token akses pesanan diperlukan.' })
+    order = database.prepare(`
+      SELECT id, order_number AS orderNumber, user_id AS userId,
+        order_status_token_hash AS orderStatusTokenHash,
+        payment_method AS paymentMethod, tracking_number AS waybill,
+        courier_code AS courierCode, shipping_rate_id AS shippingRateId,
+        shipping_carrier AS shippingCarrier, shipping_status AS shippingStatus,
+        shipping_status_updated_at AS shippingStatusUpdatedAt,
+        shipping_last_checked_at AS shippingLastCheckedAt,
+        shipping_estimate AS shippingEstimate
+      FROM orders
+      WHERE order_number = ? AND user_id IS NULL AND order_status_token_hash = ?
+    `).get(orderNumber, hashToken(token))
+    if (!order) return response.status(404).json({ error: 'Pesanan tidak ditemukan.' })
+  }
+
+  let providerUnavailable = false
+  const lastCheckedAt = Date.parse(order.shippingLastCheckedAt || '')
+  const cacheIsFresh = Number.isFinite(lastCheckedAt)
+    && Date.now() - lastCheckedAt < shippingTrackingCacheMinutes * 60 * 1000
+  if (order.waybill && !cacheIsFresh) {
+    const result = await refreshOrderTracking(order)
+    providerUnavailable = !result.success
+    order = getOrderForTracking(orderNumber)
+  }
+  response.json({ tracking: getTrackingResponse(order, providerUnavailable) })
+}))
 
 app.get('/api/favorites', requireUser, (request, response) => {
   const favorites = database.prepare('SELECT product_id AS productId FROM favorites WHERE user_id = ? ORDER BY created_at DESC, product_id')
@@ -2176,6 +2337,7 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
       orders.currency_code AS currencyCode,
       orders.shipping_method AS shippingMethod, orders.shipping_address AS shippingAddress,
       orders.shipping_carrier AS shippingCarrier, orders.shipping_service AS shippingService,
+      orders.courier_code AS courierCode, orders.shipping_estimate AS shippingEstimate,
       orders.tracking_number AS trackingNumber, orders.tracking_url AS trackingUrl,
       orders.tracking_id AS trackingId, orders.shipping_status AS shippingStatus,
       orders.shipping_status_updated_at AS shippingStatusUpdatedAt,
@@ -2195,10 +2357,43 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
       customerEmail: order.customerEmail || shippingAddress.email,
       shippingAddress,
       items: getOrderItems.all(order.id),
+      trackingEvents: getTrackingEvents(order.id),
     }
   })
   response.json({ orders })
 })
+
+app.post('/api/admin/orders/:id/tracking/refresh', requireAdmin, asyncRoute(async (request, response) => {
+  const orderId = Number(request.params.id)
+  if (!Number.isSafeInteger(orderId) || orderId < 1) return response.status(404).json({ error: 'Order not found.' })
+  const order = database.prepare(`
+    SELECT id, order_number AS orderNumber, tracking_number AS waybill,
+      courier_code AS courierCode, shipping_rate_id AS shippingRateId,
+      shipping_carrier AS shippingCarrier
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  if (!order) return response.status(404).json({ error: 'Order not found.' })
+  if (!order.waybill) return response.status(409).json({ error: 'Simpan nomor resi sebelum memperbarui pelacakan.' })
+
+  const result = await refreshOrderTracking(order)
+  const latestOrder = getOrderForTracking(order.orderNumber)
+  recordAdminAudit(request, 'shipping_tracking_refreshed', 'order', orderId, {
+    provider: 'biteship',
+    success: result.success,
+    insertedEvents: result.inserted,
+    ...(result.error ? {
+      endpoint: result.error.endpoint || null,
+      httpStatus: result.error.httpStatus ?? result.error.status ?? null,
+    } : {}),
+  })
+  response.json({
+    tracking: getTrackingResponse(latestOrder, !result.success),
+    refreshed: result.success,
+    error: result.error?.message || null,
+    shippingLastCheckedAt: latestOrder.shippingLastCheckedAt,
+    shippingError: latestOrder.shippingError,
+  })
+}))
 
 app.post('/api/admin/orders/expire-reservations', requireAdmin, (request, response) => {
   const cancelledCount = expirePendingOrderReservations({ actorEmail: request.user.email })
@@ -2239,7 +2434,7 @@ app.post('/api/admin/orders/:id/shipment/retry', requireAdmin, asyncRoute(async 
   try {
     const shipmentOrder = database.prepare(`
       SELECT order_number AS orderNumber, shipping_address AS shippingAddress,
-        shipping_rate_id AS shippingRateId
+        shipping_rate_id AS shippingRateId, courier_code AS courierCode
       FROM orders WHERE id = ?
     `).get(orderId)
     const items = database.prepare(`
@@ -2258,10 +2453,17 @@ app.post('/api/admin/orders/:id/shipment/retry', requireAdmin, asyncRoute(async 
     }, { config: shippingConfig })
     const saved = database.prepare(`
       UPDATE orders
-      SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?, tracking_id = ?,
+      SET shipping_carrier = ?, courier_code = ?, tracking_number = ?, tracking_url = ?, tracking_id = ?,
         shipping_booking_started_at = NULL, shipping_error = NULL
       WHERE id = ? AND payment_status = 'paid' AND tracking_number IS NULL
-    `).run(shipment.carrier, shipment.trackingNumber, shipment.trackingUrl, shipment.trackingId, orderId)
+    `).run(
+      shipment.carrier,
+      shipment.courierCode || shipmentOrder.courierCode || getCourierCode(shipmentOrder.shippingRateId) || null,
+      shipment.trackingNumber,
+      shipment.trackingUrl,
+      shipment.trackingId,
+      orderId,
+    )
     if (!saved.changes) {
       const currentShipment = database.prepare(`
         SELECT shipping_carrier AS shippingCarrier, tracking_number AS trackingNumber,
@@ -2353,9 +2555,16 @@ app.post('/api/admin/orders/:id/cancel', requireAdmin, (request, response) => {
 })
 
 app.patch('/api/admin/orders/:id/shipment', requireAdmin, asyncRoute(async (request, response) => {
+  for (const field of ['carrier', 'trackingNumber', 'trackingUrl']) {
+    if (request.body[field] !== undefined && typeof request.body[field] !== 'string') {
+      return response.status(400).json({ error: 'Enter shipment details as text.' })
+    }
+  }
   const orderId = Number(request.params.id)
   const existing = database.prepare(`
-    SELECT fulfillment_status AS fulfillmentStatus FROM orders WHERE id = ?
+    SELECT fulfillment_status AS fulfillmentStatus, shipping_rate_id AS shippingRateId,
+      courier_code AS courierCode, tracking_number AS trackingNumber
+    FROM orders WHERE id = ?
   `).get(orderId)
   if (!existing) return response.status(404).json({ error: 'Order not found.' })
   if (existing.fulfillmentStatus === 'cancelled') return response.status(409).json({ error: 'Shipment details cannot be changed on a cancelled order.' })
@@ -2372,29 +2581,38 @@ app.patch('/api/admin/orders/:id/shipment', requireAdmin, asyncRoute(async (requ
     return response.status(400).json({ error: 'Tracking details cannot be cleared after shipment.' })
   }
 
+  const courierCode = isEmpty
+    ? null
+    : getCourierCode(carrier) || existing.courierCode || getCourierCode(existing.shippingRateId) || null
+  const trackingChanged = existing.trackingNumber !== (trackingNumber || null)
+    || existing.courierCode !== courierCode
   database.transaction(() => {
     database.prepare(`
-      UPDATE orders SET shipping_carrier = ?, tracking_number = ?, tracking_url = ?,
-        tracking_id = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE tracking_id END,
-        shipping_status = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_status END,
-        shipping_status_updated_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_status_updated_at END,
-        shipping_last_checked_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipping_last_checked_at END,
-        delivered_email_sent_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE delivered_email_sent_at END,
-        shipment_email_sent_at = CASE WHEN tracking_number IS NOT ? THEN NULL ELSE shipment_email_sent_at END,
+      UPDATE orders SET shipping_carrier = ?, courier_code = ?, tracking_number = ?, tracking_url = ?,
+        tracking_id = CASE WHEN ? THEN NULL ELSE tracking_id END,
+        shipping_status = CASE WHEN ? THEN NULL ELSE shipping_status END,
+        shipping_status_updated_at = CASE WHEN ? THEN NULL ELSE shipping_status_updated_at END,
+        shipping_last_checked_at = CASE WHEN ? THEN NULL ELSE shipping_last_checked_at END,
+        delivered_email_sent_at = CASE WHEN ? THEN NULL ELSE delivered_email_sent_at END,
+        shipment_email_sent_at = CASE WHEN ? THEN NULL ELSE shipment_email_sent_at END,
         shipping_error = NULL
       WHERE id = ?
     `).run(
       carrier || null,
+      courierCode,
       trackingNumber || null,
       trackingUrl || null,
-      trackingNumber || null,
-      trackingNumber || null,
-      trackingNumber || null,
-      trackingNumber || null,
-      trackingNumber || null,
-      trackingNumber || null,
+      trackingChanged ? 1 : 0,
+      trackingChanged ? 1 : 0,
+      trackingChanged ? 1 : 0,
+      trackingChanged ? 1 : 0,
+      trackingChanged ? 1 : 0,
+      trackingChanged ? 1 : 0,
       orderId,
     )
+    if (trackingChanged) {
+      database.prepare('DELETE FROM shipment_tracking_events WHERE order_id = ?').run(orderId)
+    }
     recordAdminAudit(request, 'shipment_tracking_updated', 'order', orderId, {
       carrier: carrier || null,
       trackingNumber: trackingNumber || null,
@@ -2478,7 +2696,11 @@ if (shippingProvider === 'biteship') {
         onError: (order, error) => {
           const reason = error.status === 503 ? 'not_configured' : 'provider_error'
           recordSystemAudit('system', 'shipping_tracking_failed', 'order', order.id, { reason })
-          console.error('Shipment status check failed.', { orderId: order.id, reason })
+          console.error('Biteship tracking request failed.', {
+            orderId: order.id,
+            endpoint: error.endpoint || 'tracking configuration',
+            httpStatus: error.httpStatus ?? error.status ?? null,
+          })
         },
       })
     } catch {
@@ -2499,7 +2721,27 @@ app.use((error, _request, response, next) => {
     const message = error.code === 'LIMIT_FILE_SIZE'
       ? 'Each image must be 8 MB or smaller.'
       : 'Upload up to 5 images at a time.'
-    return response.status(400).json({ error: message })
+    return response.status(400).json(production
+      ? { error: message, code: error.code || 'UPLOAD_ERROR' }
+      : { error: message })
+  }
+  if (production) {
+    const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500
+      ? error.status
+      : 500
+    if (status >= 500) console.error(error)
+    const code = error.type === 'entity.too.large' || status === 413
+      ? 'PAYLOAD_TOO_LARGE'
+      : status === 400 ? 'BAD_REQUEST'
+        : status === 409 ? 'CONFLICT'
+          : status === 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_REJECTED'
+    const message = status === 413
+      ? 'Request body is too large.'
+      : status === 400 ? 'Request could not be processed.'
+        : status === 409 ? 'The request conflicts with the current state.'
+          : status === 500 ? 'Something went wrong. Please try again.'
+            : 'Request could not be completed.'
+    return response.status(status).json({ error: message, code })
   }
   if (error.status === 400) return response.status(400).json({ error: error.message })
   if (error.status === 409) return response.status(409).json({ error: error.message })

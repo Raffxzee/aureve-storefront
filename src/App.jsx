@@ -53,6 +53,11 @@ import {
   formatAuditTime,
   groupAuditLogsByOrder,
 } from './auditFormat.js'
+import {
+  formatTrackingEstimate,
+  formatTrackingStatus,
+  formatTrackingTime,
+} from './trackingFormat.js'
 
 const SHOW_WISHLIST = true
 const FREE_SHIPPING_THRESHOLD = 8000000
@@ -361,6 +366,7 @@ const shippingAuditActions = new Set([
   'delivery_email_sent',
   'delivery_email_failed',
   'shipping_status_changed',
+  'shipping_tracking_refreshed',
   'shipping_tracking_failed',
   'shipment_tracking_updated',
 ])
@@ -942,6 +948,10 @@ function App() {
   const [guestAccountOfferDismissed, setGuestAccountOfferDismissed] = useState(false)
   const [copiedCustomerTrackingId, setCopiedCustomerTrackingId] = useState('')
   const [customerTrackingCopyError, setCustomerTrackingCopyError] = useState('')
+  const [customerTrackingPanels, setCustomerTrackingPanels] = useState({})
+  const [customerTrackingLoadingId, setCustomerTrackingLoadingId] = useState('')
+  const [customerTrackingErrors, setCustomerTrackingErrors] = useState({})
+  const [adminTrackingLoadingId, setAdminTrackingLoadingId] = useState('')
   const [customerOrders, setCustomerOrders] = useState([])
   const [orderHistoryLoading, setOrderHistoryLoading] = useState(false)
   const [orderHistoryError, setOrderHistoryError] = useState('')
@@ -1615,6 +1625,71 @@ function App() {
       }, 1800)
     } catch {
       setCustomerTrackingCopyError(String(order.id))
+    }
+  }
+
+  const loadCustomerTracking = async (order) => {
+    const orderId = String(order.id)
+    setCustomerTrackingLoadingId(orderId)
+    setCustomerTrackingErrors((current) => ({ ...current, [orderId]: '' }))
+    try {
+      const token = user ? '' : window.sessionStorage.getItem('aureve_order_status_token')
+      const headers = token ? { Authorization: `Bearer ${token}` } : {}
+      const { tracking } = await requestJSON(
+        `/api/orders/${encodeURIComponent(order.orderNumber)}/tracking`,
+        { headers },
+      )
+      setCustomerTrackingPanels((current) => ({
+        ...current,
+        [orderId]: { ...tracking, isOpen: current[orderId]?.isOpen ?? true, loaded: true },
+      }))
+    } catch (requestError) {
+      setCustomerTrackingErrors((current) => ({ ...current, [orderId]: mapCheckoutError(requestError) }))
+      setCustomerTrackingPanels((current) => ({
+        ...current,
+        [orderId]: { ...current[orderId], isOpen: current[orderId]?.isOpen ?? true, loaded: false },
+      }))
+    } finally {
+      setCustomerTrackingLoadingId((current) => current === orderId ? '' : current)
+    }
+  }
+
+  const toggleCustomerTracking = (order) => {
+    const orderId = String(order.id)
+    const tracking = customerTrackingPanels[orderId]
+    if (tracking?.isOpen) {
+      setCustomerTrackingPanels((current) => ({ ...current, [orderId]: { ...current[orderId], isOpen: false } }))
+      return
+    }
+    setCustomerTrackingPanels((current) => ({
+      ...current,
+      [orderId]: { ...current[orderId], isOpen: true },
+    }))
+    if (!tracking?.loaded && customerTrackingLoadingId !== orderId) void loadCustomerTracking(order)
+  }
+
+  const refreshAdminTracking = async (order) => {
+    setAdminTrackingLoadingId(String(order.id))
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const result = await requestJSON(`/api/admin/orders/${order.id}/tracking/refresh`, {
+        method: 'POST',
+        body: '{}',
+      })
+      setAdminOrders((current) => current.map((item) => item.id === order.id ? {
+        ...item,
+        shippingStatus: result.tracking.currentStatus,
+        shippingStatusUpdatedAt: result.tracking.updatedAt,
+        shippingLastCheckedAt: result.shippingLastCheckedAt,
+        shippingError: result.shippingError,
+        trackingEvents: result.tracking.events,
+      } : item))
+      setCmsNotice(result.refreshed ? 'Riwayat pengiriman diperbarui.' : 'Data terakhir tetap tersedia; Biteship belum dapat dihubungi.')
+    } catch (requestError) {
+      setCmsError(mapCheckoutError(requestError))
+    } finally {
+      setAdminTrackingLoadingId((current) => current === String(order.id) ? '' : current)
     }
   }
 
@@ -2506,6 +2581,8 @@ function App() {
                     || (order.shippingMethod === 'express' ? 'Ekspres' : 'Standar')
                   const isCopied = copiedCustomerTrackingId === String(order.id)
                   const copyFailed = customerTrackingCopyError === String(order.id)
+                  const trackingPanel = customerTrackingPanels[String(order.id)]
+                  const trackingError = customerTrackingErrors[String(order.id)]
                   return (
                     <article key={order.id} className="py-7">
                       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -2587,26 +2664,109 @@ function App() {
                                 >
                                   {isCopied ? 'Tersalin' : 'Salin'}
                                 </button>
-                                {order.trackingUrl && (
-                                  <a
-                                    className="text-xs underline underline-offset-4 focus-ring"
-                                    href={order.trackingUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                  >
-                                    Lacak paket
-                                  </a>
-                                )}
+                                <button
+                                  type="button"
+                                  aria-expanded={Boolean(trackingPanel?.isOpen)}
+                                  aria-controls={`tracking-panel-${order.id}`}
+                                  className="text-xs underline underline-offset-4 focus-ring"
+                                  onClick={() => toggleCustomerTracking(order)}
+                                >
+                                  {trackingPanel?.isOpen ? 'Tutup pelacakan' : 'Lacak paket'}
+                                </button>
                               </div>
                               {isCopied && <p role="status" className="mt-2 text-xs text-[#596B3D]">Nomor resi tersalin.</p>}
                               {copyFailed && <p role="status" className="mt-2 text-xs text-[#8A4038]">Nomor resi belum dapat disalin. Silakan salin secara manual.</p>}
                             </>
                           )}
-                          {order.shippingStatusUpdatedAt && (
+                          {!trackingPanel?.isOpen && order.shippingStatusUpdatedAt && (
                             <p className={`${order.trackingNumber ? 'mt-3' : ''} text-xs text-[#686864]`}>
                               Status terakhir diperbarui · {formatCustomerStatusTime(order.shippingStatusUpdatedAt)}
                             </p>
                           )}
+                          <AnimatePresence initial={false}>
+                            {trackingPanel?.isOpen && (
+                              <motion.section
+                                id={`tracking-panel-${order.id}`}
+                                aria-label={`Perjalanan paket ${order.orderNumber}`}
+                                initial={reduceMotion ? false : { opacity: 0, height: 0 }}
+                                animate={{ opacity: 1, height: 'auto' }}
+                                exit={reduceMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                                transition={{ duration: reduceMotion ? 0 : 0.2 }}
+                                className="mt-4 overflow-hidden border-t border-[#D8D8D4] pt-4"
+                              >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                  <div>
+                                    <p className="nav-label text-[#686864]">Status saat ini</p>
+                                    <p className="mt-1 text-sm font-medium">{formatTrackingStatus(trackingPanel.currentStatus || order.shippingStatus)}</p>
+                                    {(trackingPanel.updatedAt || order.shippingStatusUpdatedAt) && (
+                                      <p className="mt-1 text-xs text-[#686864]">
+                                        Diperbarui · {formatTrackingTime(trackingPanel.updatedAt || order.shippingStatusUpdatedAt)}
+                                      </p>
+                                    )}
+                                  </div>
+                                  {trackingPanel.estimatedDelivery && (
+                                    <p className="text-xs text-[#686864]">
+                                      Estimasi · {formatTrackingEstimate(trackingPanel.estimatedDelivery)}
+                                    </p>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={customerTrackingLoadingId === String(order.id)}
+                                    className="text-xs underline underline-offset-4 disabled:opacity-50 focus-ring"
+                                    onClick={() => loadCustomerTracking(order)}
+                                  >
+                                    Perbarui status
+                                  </button>
+                                </div>
+                                {trackingError && (
+                                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#8A4038]">
+                                    <p role="alert">{trackingError}</p>
+                                    <button type="button" className="underline underline-offset-4" onClick={() => loadCustomerTracking(order)}>Coba lagi</button>
+                                  </div>
+                                )}
+                                {trackingPanel.providerUnavailable && (
+                                  <p role="status" className="mt-3 text-xs text-[#686864]">
+                                    {trackingPanel.updatedAt
+                                      ? `Pembaruan terakhir pada ${formatTrackingTime(trackingPanel.updatedAt)}. Status tersimpan tetap ditampilkan.`
+                                      : 'Belum ada pembaruan tersimpan. Silakan periksa kembali nanti.'}
+                                  </p>
+                                )}
+                                {customerTrackingLoadingId === String(order.id) && (
+                                  <div role="status" className="mt-4 space-y-3" aria-label="Memuat riwayat pengiriman">
+                                    {[0, 1].map((item) => (
+                                      <div key={item} className="animate-pulse border-l border-[#D8D8D4] py-2 pl-4">
+                                        <div className="h-3 w-36 bg-[#E9E9E6]" />
+                                        <div className="mt-2 h-3 w-56 max-w-full bg-[#E9E9E6]" />
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                {customerTrackingLoadingId !== String(order.id)
+                                  && !trackingError && trackingPanel.events?.length === 0 && (
+                                    <p className="mt-4 text-sm text-[#686864]">
+                                      Paket belum dijemput kurir. Kami akan memperbarui status di sini.
+                                    </p>
+                                  )}
+                                {trackingPanel.events?.length > 0 && (
+                                  <ol className="mt-4 ml-1 space-y-4 border-l border-[#D8D8D4] pl-5">
+                                    {trackingPanel.events.map((event, index) => (
+                                      <li key={`${event.occurredAt}-${index}`} className="relative">
+                                        <span
+                                          aria-hidden="true"
+                                          className={`absolute -left-[25px] top-1 h-2.5 w-2.5 border ${index === 0 ? 'border-black bg-black' : 'border-[#B8B8B3] bg-[#F7F7F5]'}`}
+                                        />
+                                        <p className="text-sm font-medium">{event.label || formatTrackingStatus(event.status)}</p>
+                                        {event.note && <p className="mt-1 text-xs leading-relaxed text-[#686864]">{event.note}</p>}
+                                        <time className="mt-1 block text-[10px] text-[#686864]" dateTime={event.occurredAt}>
+                                          {formatTrackingTime(event.occurredAt)}
+                                        </time>
+                                      </li>
+                                    ))}
+                                  </ol>
+                                )}
+                              </motion.section>
+                            )}
+                          </AnimatePresence>
                         </div>
                       )}
                       <div className="divide-y divide-[#E9E9E6]">
@@ -3264,7 +3424,7 @@ function App() {
                                       {order.paymentStatus}
                                     </span>
                                     <span className={`border px-2 py-1 text-[9px] uppercase tracking-[0.12em] ${order.shippingStatus === 'delivered' || order.fulfillmentStatus === 'delivered' ? 'border-[#287044]/30 bg-[#287044]/5 text-[#287044]' : ['picked_up', 'in_transit'].includes(order.shippingStatus) || order.fulfillmentStatus === 'shipped' ? 'border-[#315E8A]/30 bg-[#315E8A]/5 text-[#315E8A]' : 'border-[#D8D8D4] text-[#686864]'}`}>
-                                      {order.shippingStatus || order.fulfillmentStatus}
+                                      {order.shippingStatus ? formatTrackingStatus(order.shippingStatus) : formatAuditStatus(order.fulfillmentStatus)}
                                     </span>
                                     {order.shippingError && <span className="border border-[#B3261E]/30 bg-[#B3261E]/5 px-2 py-1 text-[9px] uppercase tracking-[0.12em] text-[#B3261E]">Resi gagal</span>}
                                   </div>
@@ -3329,25 +3489,52 @@ function App() {
                                         </div>
                                       </section>
                                       <section aria-label="Shipment tracking">
-                                        <p className="nav-label mb-3 text-[#686864]">Shipment tracking</p>
+                                        <p className="nav-label mb-3 text-[#686864]">Riwayat pengiriman</p>
                                         <div className="space-y-3">
                                           {order.trackingNumber && (
                                             <div className="space-y-2 border border-[#D8D8D4] bg-white p-3 text-sm">
-                                              <p className="text-xs text-[#686864]">{order.shippingCarrier || 'Courier'} · {order.shippingService || order.shippingMethod}</p>
+                                              <p className="text-xs text-[#686864]">{order.shippingCarrier || 'Kurir'} · {order.shippingService || order.shippingMethod}</p>
                                               <div className="flex items-center justify-between gap-2">
                                                 <span className="font-medium">{order.trackingNumber}</span>
                                                 <button type="button" className="text-xs underline underline-offset-4" onClick={() => copyTrackingNumber(order.trackingNumber)}>Salin</button>
                                               </div>
-                                              {order.trackingUrl && <a className="text-xs underline underline-offset-4" href={order.trackingUrl} target="_blank" rel="noreferrer">Buka link tracking</a>}
-                                              {order.shippingStatus && (
-                                                <p className="text-xs text-[#686864]">
-                                                  {order.shippingStatus.replaceAll('_', ' ')}
-                                                  {order.shippingStatusUpdatedAt ? ` · ${new Date(order.shippingStatusUpdatedAt).toLocaleString('id-ID')}` : ''}
-                                                </p>
-                                              )}
+                                              {order.trackingUrl && <a className="text-xs underline underline-offset-4" href={order.trackingUrl} target="_blank" rel="noreferrer">Lacak paket</a>}
+                                              <p className="text-xs text-[#686864]">
+                                                {formatTrackingStatus(order.shippingStatus)}
+                                                {order.shippingStatusUpdatedAt ? ` · ${formatTrackingTime(order.shippingStatusUpdatedAt)}` : ''}
+                                              </p>
                                             </div>
                                           )}
                                           {order.shippingError && <p role="alert" className="border border-[#B3261E]/30 bg-white p-3 text-xs text-[#B3261E]">{order.shippingError}</p>}
+                                          {order.trackingNumber && (
+                                            <>
+                                              {order.shippingLastCheckedAt && (
+                                                <p className="text-xs text-[#686864]">Pemeriksaan terakhir · {formatTrackingTime(order.shippingLastCheckedAt)}</p>
+                                              )}
+                                              <button
+                                                type="button"
+                                                disabled={adminTrackingLoadingId === String(order.id)}
+                                                className="w-full border border-[#D8D8D4] bg-white px-3 py-3 text-[10px] uppercase tracking-[0.16em] disabled:opacity-50"
+                                                onClick={() => refreshAdminTracking(order)}
+                                              >
+                                                {adminTrackingLoadingId === String(order.id) ? 'Memperbarui…' : 'Perbarui sekarang'}
+                                              </button>
+                                              {Array.isArray(order.trackingEvents) && order.trackingEvents.length > 0 ? (
+                                                <ol className="space-y-3 border-l border-[#D8D8D4] pl-4">
+                                                  {order.trackingEvents.map((event, index) => (
+                                                    <li key={`${event.occurredAt}-${index}`} className="relative">
+                                                      <span aria-hidden="true" className={`absolute -left-[21px] top-1 h-2 w-2 border ${index === 0 ? 'border-black bg-black' : 'border-[#B8B8B3] bg-[#F7F7F5]'}`} />
+                                                      <p className="text-xs font-medium">{event.label || formatTrackingStatus(event.status)}</p>
+                                                      {event.note && <p className="mt-1 text-xs text-[#686864]">{event.note}</p>}
+                                                      <time className="mt-1 block text-[10px] text-[#686864]" dateTime={event.occurredAt}>{formatTrackingTime(event.occurredAt)}</time>
+                                                    </li>
+                                                  ))}
+                                                </ol>
+                                              ) : (
+                                                <p className="text-xs text-[#686864]">Belum ada riwayat perjalanan paket.</p>
+                                              )}
+                                            </>
+                                          )}
                                           {(() => {
                                             const draft = shipmentDraft[order.id] || {
                                               carrier: order.shippingCarrier || '',

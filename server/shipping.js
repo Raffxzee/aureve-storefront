@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 const defaultTimeoutMs = 10000
 
 function shippingError(message, status, missingFields = []) {
@@ -98,7 +100,9 @@ async function requestBiteship(path, {
   try {
     result = await response.json()
   } catch {
-    throw shippingError('Penyedia pengiriman mengembalikan respons yang tidak valid.', 502)
+    const error = shippingError('Penyedia pengiriman mengembalikan respons yang tidak valid.', 502)
+    error.httpStatus = response.status
+    throw error
   }
   if (!result || typeof result !== 'object' || Array.isArray(result)) {
     throw shippingError('Penyedia pengiriman mengembalikan respons yang tidak valid.', 502)
@@ -137,18 +141,171 @@ export function mapBiteshipTrackingStatus(status) {
   return 'unknown'
 }
 
-export async function getShipmentStatus(trackingId, { config, fetchImpl } = {}) {
-  if (typeof trackingId !== 'string' || !trackingId.trim()) {
-    throw shippingError('Nomor pelacakan penyedia tidak valid.', 400)
+const courierCodes = new Map([
+  ['jne', 'jne'],
+  ['jnt', 'jnt'],
+  ['j&t', 'jnt'],
+  ['sicepat', 'sicepat'],
+  ['si cepat', 'sicepat'],
+  ['anteraja', 'anteraja'],
+  ['pos', 'pos'],
+  ['pos indonesia', 'pos'],
+  ['tiki', 'tiki'],
+])
+
+export function getCourierCode(value) {
+  if (typeof value !== 'string') return ''
+  const normalized = value.trim().toLowerCase()
+  if (courierCodes.has(normalized)) return courierCodes.get(normalized)
+  const rateCode = normalized.split(':', 1)[0]
+  return courierCodes.get(rateCode) || ''
+}
+
+export function getShipmentStatusLabel(status) {
+  const labels = {
+    picked_up: 'Dijemput kurir',
+    in_transit: 'Dalam perjalanan',
+    delivered: 'Terkirim',
+    returned: 'Dikembalikan',
+    cancelled: 'Dibatalkan',
   }
-  const { response, result } = await requestBiteship(
-    `/v1/trackings/${encodeURIComponent(trackingId)}`,
-    { config, fetchImpl, method: 'GET', purpose: 'tracking' },
-  )
-  if (!response.ok || result.success !== true || typeof result.status !== 'string') {
-    throw shippingError('Penyedia pengiriman gagal memeriksa status pelacakan.', 502)
+  const normalized = mapBiteshipTrackingStatus(status)
+  return labels[normalized] || 'Pembaruan pengiriman'
+}
+
+function sanitizeTrackingNote(note) {
+  if (typeof note !== 'string') return ''
+  if (/(?:recipient|penerima|nama|name|alamat|address|jalan|jl\.|telepon|phone|telp)\s*[:=]/i.test(note)) {
+    return ''
   }
-  return mapBiteshipTrackingStatus(result.status)
+  return note
+    .normalize('NFKC')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '')
+    .replace(/(?:\+?62|0)\s?[\d\s().-]{8,}/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500)
+}
+
+export function getTrackingEventKey(orderId, event) {
+  const normalizedNote = sanitizeTrackingNote(event.note).toLowerCase()
+  return createHash('sha256')
+    .update([
+      orderId,
+      new Date(event.occurredAt).toISOString(),
+      String(event.status).trim().toLowerCase(),
+      normalizedNote,
+    ].join('|'))
+    .digest('hex')
+}
+
+export async function getShipmentTracking(waybill, courierCode, { config, fetchImpl } = {}) {
+  if (typeof waybill !== 'string' || !waybill.trim()
+    || typeof courierCode !== 'string' || !/^[a-z0-9_-]+$/i.test(courierCode)) {
+    throw shippingError('Data pelacakan pengiriman tidak valid.', 400)
+  }
+  const endpoint = `/v1/trackings/${encodeURIComponent(waybill.trim())}/couriers/${encodeURIComponent(courierCode)}`
+  let response
+  let result
+  try {
+    ({ response, result } = await requestBiteship(
+      endpoint,
+      { config, fetchImpl, method: 'GET', purpose: 'tracking' },
+    ))
+  } catch (error) {
+    error.endpoint = endpoint
+    error.httpStatus = Number.isInteger(error.status) ? error.status : null
+    throw error
+  }
+  if (!response.ok || result.success === false || typeof result.status !== 'string' || !Array.isArray(result.history)) {
+    const error = shippingError('Penyedia pengiriman gagal memeriksa status pelacakan.', 502)
+    error.endpoint = endpoint
+    error.httpStatus = response.status
+    throw error
+  }
+  const history = []
+  for (const item of result.history) {
+    const timestamp = typeof item?.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+    if (!item || typeof item.status !== 'string' || !Number.isFinite(timestamp)) {
+      const error = shippingError('Penyedia pengiriman mengembalikan riwayat yang tidak valid.', 502)
+      error.endpoint = endpoint
+      error.httpStatus = response.status
+      throw error
+    }
+    const status = mapBiteshipTrackingStatus(item.status)
+    const note = sanitizeTrackingNote(item.note)
+    history.push({
+      occurredAt: new Date(timestamp).toISOString(),
+      status,
+      note: note || getShipmentStatusLabel(status),
+    })
+  }
+  return {
+    status: result.status,
+    history: history.sort((first, second) => first.occurredAt.localeCompare(second.occurredAt)),
+  }
+}
+
+export async function refreshShipmentTracking(database, order, {
+  config,
+  now = Date.now(),
+  fetchImpl,
+} = {}) {
+  const orderId = Number(order?.id)
+  const waybill = typeof order?.waybill === 'string' ? order.waybill : order?.trackingNumber
+  const courierCode = getCourierCode(order?.courierCode || order?.shippingRateId || order?.shippingCarrier)
+  const checkedAt = new Date(now).toISOString()
+  if (!Number.isSafeInteger(orderId) || orderId < 1 || !waybill || !courierCode) {
+    const error = shippingError('Nomor resi atau kode kurir belum tersedia.', 400)
+    database.prepare('UPDATE orders SET shipping_last_checked_at = ?, shipping_error = ? WHERE id = ?')
+      .run(checkedAt, error.message, orderId)
+    return { success: false, error, inserted: 0 }
+  }
+
+  try {
+    const tracking = await getShipmentTracking(waybill, courierCode, { config, fetchImpl })
+    const insertEvent = database.prepare(`
+      INSERT OR IGNORE INTO shipment_tracking_events
+        (order_id, occurred_at, status, note, event_key)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+    const insertEvents = database.transaction((events) => events.reduce((count, event) => (
+      count + insertEvent.run(
+        orderId,
+        event.occurredAt,
+        event.status,
+        event.note,
+        getTrackingEventKey(orderId, event),
+      ).changes
+    ), 0))
+    const inserted = insertEvents(tracking.history)
+    const currentStatus = mapBiteshipTrackingStatus(tracking.status)
+    const latestEvent = tracking.history.at(-1)
+    const updateOrder = database.prepare(`
+      UPDATE orders
+      SET shipping_status = CASE WHEN ? = 'unknown' THEN shipping_status ELSE ? END,
+        shipping_status_updated_at = CASE
+          WHEN ? = 'unknown' THEN shipping_status_updated_at
+          ELSE COALESCE(?, ?)
+        END,
+        shipping_last_checked_at = ?, shipping_error = NULL
+      WHERE id = ?
+    `)
+    updateOrder.run(
+      currentStatus,
+      currentStatus,
+      currentStatus,
+      latestEvent?.occurredAt || checkedAt,
+      checkedAt,
+      checkedAt,
+      orderId,
+    )
+    return { success: true, status: currentStatus, inserted, error: null }
+  } catch (error) {
+    database.prepare('UPDATE orders SET shipping_last_checked_at = ?, shipping_error = ? WHERE id = ?')
+      .run(checkedAt, error.message, orderId)
+    return { success: false, error, inserted: 0 }
+  }
 }
 
 export async function refreshPendingShipmentStatuses(database, {
@@ -161,58 +318,43 @@ export async function refreshPendingShipmentStatuses(database, {
   onStatusChange,
   onError,
 } = {}) {
-  const checkedAt = new Date(now).toISOString()
   const oldestAllowedCheck = new Date(now - intervalMinutes * 60 * 1000).toISOString()
   const orders = database.prepare(`
-    SELECT id, order_number AS orderNumber, tracking_id AS trackingId,
-      shipping_status AS shippingStatus
+    SELECT id, order_number AS orderNumber, tracking_number AS waybill,
+      courier_code AS courierCode, shipping_rate_id AS shippingRateId,
+      shipping_carrier AS shippingCarrier, shipping_status AS shippingStatus
     FROM orders
-    WHERE tracking_number IS NOT NULL AND tracking_id IS NOT NULL
+    WHERE tracking_number IS NOT NULL
+      AND COALESCE(courier_code, shipping_carrier, shipping_rate_id, '') <> ''
       AND COALESCE(shipping_status, '') NOT IN ('delivered', 'returned', 'cancelled')
       AND (shipping_last_checked_at IS NULL OR shipping_last_checked_at <= ?)
     ORDER BY id
     LIMIT ?
   `).all(oldestAllowedCheck, Math.min(20, Math.max(1, limit)))
   let updated = 0
-  const updateCheckedAt = database.prepare(`
-    UPDATE orders SET shipping_last_checked_at = ? WHERE id = ?
-  `)
-  const updateStatus = database.prepare(`
-    UPDATE orders
-    SET shipping_status = ?, shipping_status_updated_at = ?, shipping_last_checked_at = ?
-    WHERE id = ?
-  `)
 
   for (const order of orders) {
-    try {
-      const status = await getShipmentStatus(order.trackingId, { config, fetchImpl })
-      if (status === 'unknown') {
-        updateCheckedAt.run(checkedAt, order.id)
-        continue
-      }
-      if (status !== order.shippingStatus) {
-        updateStatus.run(status, checkedAt, checkedAt, order.id)
-        updated += 1
-        if (onStatusChange) {
-          try {
-            await onStatusChange(order, order.shippingStatus, status)
-          } catch {
-            console.error('Shipment status change could not be recorded.')
-          }
-        }
-        if (status === 'delivered' && onDelivered) await onDelivered(order)
-      } else {
-        updateCheckedAt.run(checkedAt, order.id)
-      }
-    } catch (error) {
-      updateCheckedAt.run(checkedAt, order.id)
+    const result = await refreshShipmentTracking(database, order, { config, fetchImpl, now })
+    if (!result.success) {
       if (onError) {
         try {
-          await onError(order, error)
+          await onError(order, result.error)
         } catch {
           console.error('Shipment tracking error could not be recorded.')
         }
       }
+      continue
+    }
+    if (result.status !== 'unknown' && result.status !== order.shippingStatus) {
+      updated += 1
+      if (onStatusChange) {
+        try {
+          await onStatusChange(order, order.shippingStatus, result.status)
+        } catch {
+          console.error('Shipment status change could not be recorded.')
+        }
+      }
+      if (result.status === 'delivered' && onDelivered) await onDelivered(order)
     }
   }
   return { checked: orders.length, updated }
@@ -334,6 +476,7 @@ export async function createShipment(order, { config, fetchImpl }) {
     && typeof result.details?.waybill_id === 'string' && result.details.waybill_id) {
     return {
       carrier: courierCompany,
+      courierCode: courierCompany,
       trackingNumber: result.details.waybill_id,
       trackingUrl: 'https://track.biteship.com/',
       trackingId: null,
@@ -355,6 +498,7 @@ export async function createShipment(order, { config, fetchImpl }) {
   }
   return {
     carrier: typeof courier.company === 'string' ? courier.company : courierCompany,
+    courierCode: courierCompany,
     trackingNumber: courier.waybill_id,
     trackingUrl: parsedTrackingUrl.toString(),
     trackingId: typeof courier.tracking_id === 'string' && courier.tracking_id ? courier.tracking_id : null,
