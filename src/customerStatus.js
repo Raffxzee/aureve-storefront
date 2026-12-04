@@ -37,7 +37,9 @@ export function getCustomerStatusSteps(order = {}) {
   ) {
     return {
       currentStepId: 'cancelled',
-      message: 'Pesanan ini dibatalkan.',
+      message: order?.refundStatus === 'pending_manual'
+        ? 'Pesanan dibatalkan. Pengembalian dana sedang diproses.'
+        : 'Pesanan ini dibatalkan.',
       status: 'cancelled',
       steps: cancelledSteps.map((step) => ({ ...step })),
     }

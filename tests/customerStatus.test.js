@@ -46,6 +46,10 @@ test('cancelled, returned, failed-payment, and unknown orders use customer-frien
     assert.equal(result.message.includes('unknown_provider_state'), false)
     assert.equal(result.message.includes('unmapped'), false)
   }
+  assert.equal(
+    getCustomerStatusSteps({ fulfillmentStatus: 'cancelled', refundStatus: 'pending_manual' }).message,
+    'Pesanan dibatalkan. Pengembalian dana sedang diproses.',
+  )
 })
 
 test('checkout errors are translated to concise Indonesian guidance', () => {

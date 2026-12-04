@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 import Database from 'better-sqlite3'
 import {
+  cancelBiteshipOrder,
   getFallbackShippingRates,
   getCourierCode,
   getMissingShippingConfigVariables,
@@ -23,6 +24,7 @@ import {
   mapBiteshipTrackingStatus,
   refreshPendingShipmentStatuses,
 } from '../server/shipping.js'
+import { getCustomerStatusSteps } from '../src/customerStatus.js'
 import { formatTrackingEstimate, formatTrackingStatus } from '../src/trackingFormat.js'
 import { createDeliveredEmailSender } from '../server/shippingNotifications.js'
 import {
@@ -49,6 +51,8 @@ const shipmentRequestCounts = new Map()
 const shippingRateBodies = []
 const shipmentBodies = []
 const trackingRequestPaths = []
+const shipmentCancellationRequests = []
+const shipmentCancellationFailureIds = new Set()
 
 test('tracking labels and delivery estimates are customer-readable', () => {
   assert.equal(formatTrackingStatus('picked_up'), 'Dijemput kurir')
@@ -56,6 +60,26 @@ test('tracking labels and delivery estimates are customer-readable', () => {
   assert.equal(formatTrackingStatus('unmapped'), 'Pembaruan pengiriman')
   assert.equal(formatTrackingEstimate('3-6 days'), '3 sampai 6 hari')
   assert.equal(formatTrackingEstimate('3-6 business days'), '3 sampai 6 hari kerja')
+})
+
+test('Biteship shipment cancellation uses its documented order endpoint and reason fields', async () => {
+  let requestUrl = ''
+  let requestOptions
+  const result = await cancelBiteshipOrder('fixture-order-id', 'Customer request', {
+    config: { apiKey: 'fixture-only', baseUrl: 'https://shipping.invalid' },
+    fetchImpl: async (url, options) => {
+      requestUrl = url
+      requestOptions = options
+      return new Response(JSON.stringify({ success: true, status: 'cancelled' }))
+    },
+  })
+  assert.equal(result.success, true)
+  assert.equal(requestUrl, 'https://shipping.invalid/v1/orders/fixture-order-id/cancel')
+  assert.equal(requestOptions.method, 'POST')
+  assert.deepEqual(JSON.parse(requestOptions.body), {
+    cancellation_reason_code: 'others',
+    cancellation_reason: 'Customer request',
+  })
 })
 
 test('fallback shipping rates retain fixed services and complimentary standard threshold', () => {
@@ -481,6 +505,18 @@ before(async () => {
         }))
         return
       }
+      const cancellationMatch = request.url.match(/^\/v1\/orders\/([^/]+)\/cancel$/)
+      if (cancellationMatch) {
+        const orderId = decodeURIComponent(cancellationMatch[1])
+        shipmentCancellationRequests.push({ orderId, body })
+        if (shipmentCancellationFailureIds.has(orderId)) {
+          response.statusCode = 502
+          response.end(JSON.stringify({ success: false, status: 'pending' }))
+          return
+        }
+        response.end(JSON.stringify({ success: true, status: 'cancelled' }))
+        return
+      }
       if (request.url === '/v1/orders') {
         shipmentBodies.push(body)
         const referenceId = body.reference_id
@@ -567,7 +603,8 @@ before(async () => {
   await waitForApi()
   const database = new Database(resolve(testDirectory, 'app.sqlite'))
   database.prepare(`
-    UPDATE products SET weight_grams = 1000, length_cm = 30, width_cm = 20, height_cm = 10
+    UPDATE products SET weight_grams = 1000, length_cm = 30, width_cm = 20, height_cm = 10,
+      description = CASE WHEN description = '' THEN 'A readiness test product description.' ELSE description END
   `).run()
   database.close()
 })
@@ -690,8 +727,9 @@ test('email verification, password reset, admin audit log, and database backup w
       heightCm: 10,
     }),
   })
-  assert.equal(missingPackageWeight.response.status, 400)
-  assert.match(missingPackageWeight.body.error, /Package weight/)
+  assert.equal(missingPackageWeight.response.status, 201)
+  assert.ok(missingPackageWeight.body.product.missingFields.includes('weight_grams'))
+  assert.ok(missingPackageWeight.body.product.missingFields.includes('stock'))
   const blockedOrigin = await request('/api/admin/settings/contact', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie, Origin: 'https://attacker.example' },
@@ -790,6 +828,9 @@ test('email verification, password reset, admin audit log, and database backup w
   const initialInventory = await request('/api/admin/products', { headers: { Cookie: adminCookie } })
   const blazer = initialInventory.body.products.find((product) => product.id === 1)
   assert.equal(blazer.stockBySize.S, 0)
+  assert.ok(blazer.missingFields.includes('stock'))
+  const unavailableBlazer = await request('/api/products')
+  assert.equal(unavailableBlazer.body.products.some((product) => product.id === 1), false)
   const setInventory = await request('/api/admin/products/1/inventory', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -797,6 +838,8 @@ test('email verification, password reset, admin audit log, and database backup w
   })
   assert.equal(setInventory.response.status, 200)
   assert.equal(setInventory.body.product.stockBySize.S, 2)
+  const completeBlazer = await request('/api/products')
+  assert.ok(completeBlazer.body.products.some((product) => product.id === 1))
 
   const checkoutBody = {
     items: [{ id: 1, size: 'S', quantity: 2 }],
@@ -819,6 +862,47 @@ test('email verification, password reset, admin audit log, and database backup w
     shippingPrice: 0,
     paymentMethod: 'sandbox',
   }
+  const productForEdit = completeBlazer.body.products.find((product) => product.id === 1)
+  const editableProduct = Object.fromEntries([
+    'name', 'price', 'category', 'color', 'material', 'audience', 'sizes', 'gallery',
+    'description', 'weightGrams', 'lengthCm', 'widthCm', 'heightCm',
+  ].map((field) => [field, productForEdit[field]]))
+  const editIncompleteProduct = await request('/api/admin/products/1', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({ ...editableProduct, description: '' }),
+  })
+  assert.equal(editIncompleteProduct.response.status, 200)
+  assert.ok(editIncompleteProduct.body.product.missingFields.includes('description'))
+  const incompletePublicCatalog = await request('/api/products')
+  assert.equal(incompletePublicCatalog.body.products.some((product) => product.id === 1), false)
+  const publishIncompleteProduct = await request('/api/admin/products/1', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({ isActive: true }),
+  })
+  assert.equal(publishIncompleteProduct.response.status, 409)
+  assert.ok(publishIncompleteProduct.body.missingFields.includes('description'))
+  const incompleteCheckout = await request('/api/checkout', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': '00000000-0000-4000-8000-000000000005',
+    },
+    body: JSON.stringify(checkoutBody),
+  })
+  assert.equal(incompleteCheckout.response.status, 400)
+  assert.match(incompleteCheckout.body.error, /listing is incomplete/)
+  const restoreCompleteProduct = await request('/api/admin/products/1', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+    body: JSON.stringify({
+      ...editableProduct,
+      description: 'A considered wool blazer for everyday wear.',
+    }),
+  })
+  assert.equal(restoreCompleteProduct.response.status, 200)
+
   const shippingRates = await request('/api/shipping/rates', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1518,6 +1602,185 @@ test('expired unpaid orders are cancelled and stock is restored once', async () 
   const finalInventory = await request('/api/admin/products', { headers: { Cookie: sharedAdminCookie } })
   const finalProduct = finalInventory.body.products.find((product) => product.id === 2)
   assert.equal(finalProduct.stockBySize.M, 2)
+})
+
+test('paid orders cancel shipments first, restore stock once, and record manual refund audit', async () => {
+  const database = new Database(resolve(testDirectory, 'app.sqlite'))
+  const customerId = database.prepare('SELECT id FROM users WHERE email = ?')
+    .get('readiness-check@example.com').id
+  const customerSessionToken = randomBytes(32).toString('hex')
+  database.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
+    .run(createHash('sha256').update(customerSessionToken).digest('hex'), customerId, Date.now() + 60_000)
+  sharedCustomerCookie = `aureve_session=${customerSessionToken}`
+  database.prepare(`
+    INSERT INTO products (
+      id, name, price, currency_code, category, color, material, audience, sizes, gallery,
+      weight_grams, length_cm, width_cm, height_cm, description, is_active
+    ) VALUES (
+      90, 'Cancellation fixture', 100000, 'IDR', 'Test', 'Black', 'Cotton', 'unisex',
+      '["M"]', '["https://images.example.test/cancel.jpg"]', 100, 10, 10, 10, 'Complete test product', 1
+    )
+  `).run()
+  database.prepare(`
+    INSERT INTO product_inventory (product_id, size, quantity) VALUES (90, 'M', 10)
+  `).run()
+
+  const createPaidOrder = (orderNumber, {
+    fulfillmentStatus = 'processing',
+    shippingStatus = null,
+    trackingNumber = null,
+    trackingId = null,
+  } = {}) => {
+    const insert = database.prepare(`
+      INSERT INTO orders (
+        order_number, user_id, subtotal, shipping, total, shipping_method, shipping_address,
+        shipping_carrier, tracking_number, tracking_id, courier_code, payment_method,
+        payment_status, fulfillment_status, shipping_status, currency_code
+      ) VALUES (?, ?, 100000, 0, 100000, 'standard', ?, 'JNE', ?, ?, 'jne',
+        'midtrans', 'paid', ?, ?, 'IDR')
+    `).run(
+      orderNumber,
+      customerId,
+      JSON.stringify({
+        name: 'Private Customer',
+        email: 'private-customer@example.test',
+        phone: '+6281234567890',
+        address: '12 Private Road',
+        city: 'Jakarta',
+        postalCode: '12345',
+      }),
+      trackingNumber,
+      trackingId,
+      fulfillmentStatus,
+      shippingStatus,
+    )
+    database.prepare(`
+      INSERT INTO order_items (order_id, product_id, product_name, unit_price, size, quantity)
+      VALUES (?, 90, 'Cancellation fixture', 100000, 'M', 1)
+    `).run(insert.lastInsertRowid)
+    database.prepare(`
+      UPDATE product_inventory SET quantity = quantity - 1 WHERE product_id = 90 AND size = 'M'
+    `).run()
+    return insert.lastInsertRowid
+  }
+
+  const successOrderId = createPaidOrder('AUR-CANCEL-PAID-SUCCESS', {
+    trackingNumber: 'CANCEL-WAYBILL-SUCCESS',
+    trackingId: 'TRACKING-CANCEL-SUCCESS',
+  })
+  const failedOrderId = createPaidOrder('AUR-CANCEL-PAID-FAIL', {
+    trackingNumber: 'CANCEL-WAYBILL-FAIL',
+    trackingId: 'TRACKING-CANCEL-FAIL',
+  })
+  const shippedOrderId = createPaidOrder('AUR-CANCEL-PAID-SHIPPED', {
+    fulfillmentStatus: 'shipped',
+    shippingStatus: 'in_transit',
+    trackingNumber: 'CANCEL-WAYBILL-SHIPPED',
+    trackingId: 'TRACKING-CANCEL-SHIPPED',
+  })
+  assert.equal(database.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 90 AND size = 'M'
+  `).get()?.quantity, 7)
+  database.close()
+
+  const requestStart = shipmentCancellationRequests.length
+  const invalidCancellationReason = await request(`/api/admin/orders/${successOrderId}/cancel-paid`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: JSON.stringify({ reason: 'no' }),
+  })
+  assert.equal(invalidCancellationReason.response.status, 400)
+  assert.equal(shipmentCancellationRequests.length, requestStart)
+
+  const successCancellation = await request(`/api/admin/orders/${successOrderId}/cancel-paid`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: JSON.stringify({ reason: 'Customer requested cancellation' }),
+  })
+  assert.equal(successCancellation.response.status, 200)
+  assert.equal(successCancellation.body.refundStatus, 'pending_manual')
+  assert.equal(successCancellation.body.paymentStatus, 'paid')
+  assert.equal(successCancellation.body.fulfillmentStatus, 'cancelled')
+  assert.equal(shipmentCancellationRequests.length, requestStart + 1)
+  assert.equal(shipmentCancellationRequests.at(-1).orderId, 'TRACKING-CANCEL-SUCCESS')
+  assert.equal(shipmentCancellationRequests.at(-1).body.cancellation_reason_code, 'others')
+  assert.equal(shipmentCancellationRequests.at(-1).body.cancellation_reason, 'Customer requested cancellation')
+
+  const databaseAfterSuccess = new Database(resolve(testDirectory, 'app.sqlite'))
+  assert.equal(databaseAfterSuccess.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 90 AND size = 'M'
+  `).get().quantity, 8)
+  const audit = databaseAfterSuccess.prepare(`
+    SELECT action, details FROM admin_audit_logs
+    WHERE action = 'order_cancelled_paid' AND entity_id = ?
+  `).get(String(successOrderId))
+  assert.ok(audit)
+  assert.equal(audit.action, 'order_cancelled_paid')
+  const auditDetails = JSON.parse(audit.details)
+  assert.equal(auditDetails.reason, 'Customer requested cancellation')
+  assert.equal(auditDetails.orderNumber, 'AUR-CANCEL-PAID-SUCCESS')
+  for (const privateValue of ['private-customer@example.test', '+6281234567890', '12 Private Road']) {
+    assert.equal(audit.details.includes(privateValue), false)
+  }
+  databaseAfterSuccess.close()
+
+  const customerOrders = await request('/api/orders', { headers: { Cookie: sharedCustomerCookie } })
+  const cancelledCustomerOrder = customerOrders.body.orders.find((order) => order.id === successOrderId)
+  assert.equal(cancelledCustomerOrder.refundStatus, 'pending_manual')
+  assert.equal(
+    getCustomerStatusSteps(cancelledCustomerOrder).message,
+    'Pesanan dibatalkan. Pengembalian dana sedang diproses.',
+  )
+
+  const duplicateCancellation = await request(`/api/admin/orders/${successOrderId}/cancel-paid`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: JSON.stringify({ reason: 'Customer requested cancellation again' }),
+  })
+  assert.equal(duplicateCancellation.response.status, 409)
+  const countAfterDuplicate = shipmentCancellationRequests.length
+  assert.equal(countAfterDuplicate, requestStart + 1)
+
+  shipmentCancellationFailureIds.add('TRACKING-CANCEL-FAIL')
+  const failedCancellation = await request(`/api/admin/orders/${failedOrderId}/cancel-paid`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: JSON.stringify({ reason: 'Customer asked to stop order' }),
+  })
+  shipmentCancellationFailureIds.delete('TRACKING-CANCEL-FAIL')
+  assert.equal(failedCancellation.response.status, 502)
+  assert.match(failedCancellation.body.error, /Status pesanan di toko tidak berubah/)
+  const databaseAfterFailure = new Database(resolve(testDirectory, 'app.sqlite'))
+  const failedOrder = databaseAfterFailure.prepare(`
+    SELECT payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
+      refund_status AS refundStatus
+    FROM orders WHERE id = ?
+  `).get(failedOrderId)
+  assert.deepEqual(failedOrder, {
+    paymentStatus: 'paid',
+    fulfillmentStatus: 'processing',
+    refundStatus: null,
+  })
+  assert.equal(databaseAfterFailure.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 90 AND size = 'M'
+  `).get().quantity, 8)
+  databaseAfterFailure.close()
+
+  const shippedCancellation = await request(`/api/admin/orders/${shippedOrderId}/cancel-paid`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: sharedAdminCookie },
+    body: JSON.stringify({ reason: 'Customer asked to stop order' }),
+  })
+  assert.equal(shippedCancellation.response.status, 409)
+  assert.equal(shipmentCancellationRequests.some(({ orderId }) => orderId === 'TRACKING-CANCEL-SHIPPED'), false)
+
+  const finalDatabase = new Database(resolve(testDirectory, 'app.sqlite'))
+  assert.equal(finalDatabase.prepare(`
+    SELECT quantity FROM product_inventory WHERE product_id = 90 AND size = 'M'
+  `).get().quantity, 8)
+  finalDatabase.prepare('DELETE FROM orders WHERE id IN (?, ?, ?)').run(successOrderId, failedOrderId, shippedOrderId)
+  finalDatabase.prepare('DELETE FROM products WHERE id = 90').run()
+  finalDatabase.close()
 })
 
 test('admin inventory edits detect concurrent modifications (optimistic concurrency)', async () => {

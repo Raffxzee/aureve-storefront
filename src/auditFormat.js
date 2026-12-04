@@ -21,6 +21,7 @@ const auditActions = {
   deactivated: { label: 'Produk disembunyikan', tone: 'warning', icon: 'PackageX' },
   deleted: { label: 'Item dihapus', tone: 'danger', icon: 'Trash2' },
   cancelled: { label: 'Pesanan dibatalkan', tone: 'warning', icon: 'CircleX' },
+  order_cancelled_paid: { label: 'Pesanan lunas dibatalkan', tone: 'warning', icon: 'CircleX' },
 }
 
 const orderStatuses = {
@@ -145,6 +146,7 @@ export function formatAuditSummary(log) {
   }
   if (log?.action === 'expired') return 'Masa reservasi stok berakhir'
   if (log?.action === 'cancelled') return 'Dibatalkan oleh admin'
+  if (log?.action === 'order_cancelled_paid') return asText(details.reason)
   if (log?.action === 'payment_initialization_failed') return 'Pembayaran tidak dapat dimulai'
   if (Array.isArray(details.fields) && details.fields.length > 0) {
     return `${details.fields.length} bidang diperbarui`

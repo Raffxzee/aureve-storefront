@@ -33,6 +33,7 @@ test('audit actions have readable labels, tones, and icon names', () => {
     deactivated: ['Produk disembunyikan', 'warning'],
     deleted: ['Item dihapus', 'danger'],
     cancelled: ['Pesanan dibatalkan', 'warning'],
+    order_cancelled_paid: ['Pesanan lunas dibatalkan', 'warning'],
   }
 
   for (const [action, [label, tone]] of Object.entries(expectedActions)) {
@@ -78,6 +79,10 @@ test('audit summaries describe status, shipment, stock, and safe failures', () =
     details: { error: 'provider returned internal response with secret data' },
   }), 'Penyedia pengiriman mengalami kendala')
   assert.equal(formatAuditSummary({ action: 'shipment_created', details: {} }), '')
+  assert.equal(formatAuditSummary({
+    action: 'order_cancelled_paid',
+    details: { reason: 'Customer requested cancellation' },
+  }), 'Customer requested cancellation')
   assert.equal(formatAuditSummary({ action: 'unknown', details: null }), '')
 })
 

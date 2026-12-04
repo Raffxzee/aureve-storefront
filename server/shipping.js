@@ -246,6 +246,32 @@ export async function getShipmentTracking(waybill, courierCode, { config, fetchI
   }
 }
 
+export async function cancelBiteshipOrder(orderId, reason, { config, fetchImpl } = {}) {
+  if (typeof orderId !== 'string' || !orderId.trim()) {
+    throw shippingError('ID pesanan Biteship tidak tersedia untuk pembatalan.', 400)
+  }
+  const endpoint = `/v1/orders/${encodeURIComponent(orderId.trim())}/cancel`
+  let response
+  let result
+  try {
+    ({ response, result } = await requestBiteship(endpoint, {
+      config,
+      fetchImpl,
+      body: {
+        cancellation_reason_code: 'others',
+        cancellation_reason: reason,
+      },
+      purpose: 'tracking',
+    }))
+  } catch {
+    throw shippingError('Resi Biteship belum berhasil dibatalkan. Status pesanan di toko tidak berubah.', 502)
+  }
+  if (!response.ok || result.success !== true || result.status !== 'cancelled') {
+    throw shippingError('Resi Biteship belum berhasil dibatalkan. Status pesanan di toko tidak berubah.', 502)
+  }
+  return { success: true }
+}
+
 export async function refreshShipmentTracking(database, order, {
   config,
   now = Date.now(),

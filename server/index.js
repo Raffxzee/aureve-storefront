@@ -16,7 +16,9 @@ import {
   verifyMidtransSignature,
 } from './midtrans.js'
 import { assertProductionConfig } from './productionConfig.js'
+import { getProductReadiness } from './productReadiness.js'
 import {
+  cancelBiteshipOrder,
   createShipment,
   getFallbackShippingRates,
   getMissingShippingConfigVariables,
@@ -165,6 +167,7 @@ database.exec(`
     shipping_error TEXT,
     payment_method TEXT NOT NULL,
     payment_status TEXT NOT NULL,
+    refund_status TEXT,
     midtrans_order_id TEXT,
     midtrans_gross_amount INTEGER,
     midtrans_redirect_url TEXT,
@@ -340,6 +343,9 @@ for (const [column, definition] of [
     database.exec(`ALTER TABLE orders ADD COLUMN ${column} ${definition}`)
   }
 }
+if (!database.pragma('table_info(orders)').some((column) => column.name === 'refund_status')) {
+  database.exec('ALTER TABLE orders ADD COLUMN refund_status TEXT')
+}
 const orderUserColumn = database.pragma('table_info(orders)').find((column) => column.name === 'user_id')
 if (orderUserColumn?.notnull) {
   database.pragma('foreign_keys = OFF')
@@ -369,6 +375,7 @@ if (orderUserColumn?.notnull) {
           shipping_error TEXT,
           payment_method TEXT NOT NULL,
           payment_status TEXT NOT NULL,
+          refund_status TEXT,
           midtrans_order_id TEXT,
           midtrans_gross_amount INTEGER,
           midtrans_redirect_url TEXT,
@@ -382,12 +389,12 @@ if (orderUserColumn?.notnull) {
         INSERT INTO orders_guest_checkout (
           id, order_number, user_id, subtotal, shipping, total, shipping_method,
           shipping_address, shipping_carrier, shipping_service, shipping_rate_id, shipping_booking_started_at, tracking_number, tracking_url,
-          payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
+          payment_method, payment_status, refund_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
           order_status_token_hash, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         )
         SELECT id, order_number, user_id, subtotal, shipping, total, shipping_method,
           shipping_address, shipping_carrier, shipping_service, shipping_rate_id, shipping_booking_started_at, tracking_number, tracking_url,
-          payment_method, payment_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
+          payment_method, payment_status, refund_status, midtrans_order_id, midtrans_gross_amount, midtrans_redirect_url,
           order_status_token_hash, fulfillment_status, reservation_expires_at, checkout_ip, currency_code, created_at
         FROM orders;
         DROP TABLE orders;
@@ -904,6 +911,18 @@ function restoreReservedOrderStock(orderId) {
   return items.length
 }
 
+function canCancelPaidOrder(order) {
+  const shipmentHasMoved = ['picked_up', 'in_transit', 'delivered', 'returned'].includes(order.shippingStatus)
+  const needsBiteshipCancellation = Boolean(order.trackingNumber) && shippingProvider === 'biteship'
+  return order.paymentStatus === 'paid'
+    && ['processing', 'packed'].includes(order.fulfillmentStatus)
+    && !order.refundStatus
+    && !shipmentHasMoved
+    && (!needsBiteshipCancellation || Boolean(order.trackingId))
+}
+
+const paidCancellationsInProgress = new Set()
+
 function expirePendingOrderReservations({ actorEmail = 'system' } = {}) {
   const now = Date.now()
   cleanExpiredSessions.run(now)
@@ -995,7 +1014,7 @@ function presentProduct(row) {
     database.prepare('SELECT size, quantity FROM product_inventory WHERE product_id = ?').all(row.id)
       .map(({ size, quantity }) => [size, quantity]),
   )
-  return {
+  const product = {
     ...row,
     currencyCode: row.currency_code,
     unitsSold: row.units_sold || 0,
@@ -1017,6 +1036,8 @@ function presentProduct(row) {
     created_at: undefined,
     updated_at: undefined,
   }
+  product.missingFields = getProductReadiness(product)
+  return product
 }
 
 function syncProductInventory(productId, sizes) {
@@ -1040,23 +1061,21 @@ function validateProduct(input) {
   const gallery = Array.isArray(input.gallery) ? input.gallery : []
   const validImages = gallery.length > 0 && gallery.length <= 5 && gallery.every(isValidImageReference)
 
-  if (name.length < 2 || name.length > 120) return { error: 'Product name must be between 2 and 120 characters.' }
-  if (!Number.isInteger(price) || price < 1 || price > 100000000) return { error: 'Enter a valid product price in IDR.' }
-  if (!category || category.length > 60 || !color || color.length > 60 || !material || material.length > 100) return { error: 'Complete the product category, color, and material.' }
+  if ((name.length > 0 && name.length < 2) || name.length > 120) return { error: 'Product name must be between 2 and 120 characters.' }
+  if (!Number.isInteger(price) || price < 0 || price > 100000000) return { error: 'Enter a valid product price in IDR.' }
+  if (category.length > 60 || !color || color.length > 60 || !material || material.length > 100) return { error: 'Complete the product category, color, and material.' }
   if (!['men', 'women', 'unisex'].includes(audience)) return { error: 'Choose a valid product audience.' }
   if (!sizes.length || sizes.length > 12 || sizes.some((size) => typeof size !== 'string' || !size.trim() || size.length > 24)) return { error: 'Add between 1 and 12 valid sizes.' }
   if (!validImages) return { error: 'Add between 1 and 5 valid image files or http(s) image URLs.' }
   if (description.length > 2000) return { error: 'Product description must be 2000 characters or less.' }
-  if (!Number.isSafeInteger(weightGrams) || weightGrams < 1 || weightGrams > 1000000) {
-    return { error: 'Package weight (grams) is required and must be between 1 and 1,000,000.' }
-  }
-  for (const [, value, label] of [
-    ['lengthCm', lengthCm, 'Package length (cm)'],
-    ['widthCm', widthCm, 'Package width (cm)'],
-    ['heightCm', heightCm, 'Package height (cm)'],
+  for (const [, value, label, maximum] of [
+    ['weightGrams', weightGrams, 'Package weight (grams)', 1000000],
+    ['lengthCm', lengthCm, 'Package length (cm)', 500],
+    ['widthCm', widthCm, 'Package width (cm)', 500],
+    ['heightCm', heightCm, 'Package height (cm)', 500],
   ]) {
-    if (!Number.isSafeInteger(value) || value < 1 || value > 500) {
-      return { error: `${label} is required and must be between 1 and 500.` }
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+      return { error: `${label} must be a whole number between 0 and ${maximum}.` }
     }
   }
   return { value: { name, price, category, color, material, audience, sizes, gallery, description, weightGrams, lengthCm, widthCm, heightCm } }
@@ -1121,8 +1140,10 @@ function getShippingItems(items) {
   }
   const productIds = [...new Set(requestedItems.map((item) => item.id))]
   const products = new Map(database.prepare(`
-    SELECT id, name, price, weight_grams AS weightGrams, length_cm AS lengthCm,
-      width_cm AS widthCm, height_cm AS heightCm, description
+    SELECT products.id, products.name, products.price, products.category, products.description,
+      products.weight_grams AS weightGrams, products.length_cm AS lengthCm,
+      products.width_cm AS widthCm, products.height_cm AS heightCm,
+      EXISTS(SELECT 1 FROM product_inventory WHERE product_id = products.id AND quantity > 0) AS hasStock
     FROM products WHERE is_active = 1 AND id IN (${productIds.map(() => '?').join(',')})
   `).all(...productIds).map((product) => [product.id, product]))
   if (products.size !== productIds.length) {
@@ -1132,6 +1153,11 @@ function getShippingItems(items) {
   }
   return requestedItems.map(({ id, quantity }) => {
     const product = products.get(id)
+    if (getProductReadiness(product).length) {
+      const error = new Error('One or more products cannot be purchased because the product listing is incomplete.')
+      error.status = 400
+      throw error
+    }
     return { ...product, value: product.price, quantity }
   })
 }
@@ -1506,7 +1532,14 @@ app.get('/api/products', (_request, response) => {
       ), 0) AS units_sold
     FROM products WHERE products.is_active = 1 ORDER BY products.id
   `).all()
-  response.json({ products: rows.map(presentProduct) })
+  const products = rows.map(presentProduct)
+    .filter((product) => product.missingFields.length === 0)
+    .map((product) => {
+      const publicProduct = { ...product }
+      delete publicProduct.missingFields
+      return publicProduct
+    })
+  response.json({ products })
 })
 
 app.get('/api/journal', (_request, response) => {
@@ -1831,7 +1864,11 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
   const normalizedItems = []
   const productIds = [...new Set(requestedItems.map((item) => item.id))]
   const products = new Map(
-    database.prepare('SELECT * FROM products WHERE id IN (' + productIds.map(() => '?').join(',') + ') AND is_active = 1')
+    database.prepare(`
+      SELECT products.*,
+        EXISTS(SELECT 1 FROM product_inventory WHERE product_id = products.id AND quantity > 0) AS hasStock
+      FROM products WHERE products.id IN (${productIds.map(() => '?').join(',')})
+    `)
       .all(...productIds)
       .map((p) => [p.id, p])
   )
@@ -1846,8 +1883,13 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
 
   for (const item of requestedItems) {
     const productRow = products.get(item.id)
-    if (!productRow || !JSON.parse(productRow.sizes).includes(item.size)) {
+    if (!productRow || !productRow.is_active || !JSON.parse(productRow.sizes).includes(item.size)) {
       return response.status(400).json({ error: 'One or more items in your bag are invalid.' })
+    }
+    if (getProductReadiness(productRow).some((field) => field !== 'stock')) {
+      return response.status(400).json({
+        error: 'One or more products cannot be purchased because the product listing is incomplete.',
+      })
     }
     const quantity = inventory.get(`${item.id}:${item.size}`) ?? 0
     if (quantity < item.quantity) {
@@ -2076,7 +2118,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
 app.get('/api/orders', requireUser, (request, response) => {
   const orders = database.prepare(`
     SELECT id, order_number AS orderNumber, subtotal, shipping, total, currency_code AS currencyCode, shipping_method AS shippingMethod,
-      payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus,
+      payment_status AS paymentStatus, fulfillment_status AS fulfillmentStatus, refund_status AS refundStatus,
       shipping_carrier AS shippingCarrier, shipping_service AS shippingService,
       shipping_estimate AS shippingEstimate,
       tracking_number AS trackingNumber, tracking_url AS trackingUrl,
@@ -2190,6 +2232,15 @@ app.patch('/api/admin/products/:id', requireAdmin, (request, response) => {
   const existing = database.prepare('SELECT * FROM products WHERE id = ?').get(productId)
   if (!existing) return response.status(404).json({ error: 'Product not found.' })
   if (typeof request.body.isActive === 'boolean') {
+    if (request.body.isActive) {
+      const missingFields = presentProduct(existing).missingFields
+      if (missingFields.length) {
+        return response.status(409).json({
+          error: 'Lengkapi data produk sebelum menayangkannya.',
+          missingFields,
+        })
+      }
+    }
     database.prepare('UPDATE products SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(Number(request.body.isActive), productId)
   } else {
@@ -2345,7 +2396,9 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
       orders.delivered_email_sent_at AS deliveredEmailSentAt,
       orders.shipment_email_sent_at AS shipmentEmailSentAt,
       orders.shipping_error AS shippingError,
-      orders.payment_method AS paymentMethod, orders.payment_status AS paymentStatus, orders.fulfillment_status AS fulfillmentStatus,
+      orders.payment_method AS paymentMethod, orders.payment_status AS paymentStatus,
+      orders.refund_status AS refundStatus, orders.fulfillment_status AS fulfillmentStatus,
+      orders.tracking_id AS trackingId,
       orders.created_at AS createdAt, users.name AS customerName, users.email AS customerEmail,
       (SELECT COUNT(*) FROM order_items WHERE order_items.order_id = orders.id) AS itemCount
     FROM orders LEFT JOIN users ON users.id = orders.user_id ORDER BY orders.created_at DESC
@@ -2358,6 +2411,7 @@ app.get('/api/admin/orders', requireAdmin, (_request, response) => {
       shippingAddress,
       items: getOrderItems.all(order.id),
       trackingEvents: getTrackingEvents(order.id),
+      canCancelPaid: canCancelPaidOrder(order),
     }
   })
   response.json({ orders })
@@ -2554,6 +2608,80 @@ app.post('/api/admin/orders/:id/cancel', requireAdmin, (request, response) => {
   response.json({ success: true, paymentStatus: 'cancelled', fulfillmentStatus: 'cancelled' })
 })
 
+app.post('/api/admin/orders/:id/cancel-paid', requireAdmin, asyncRoute(async (request, response) => {
+  const reason = typeof request.body.reason === 'string' ? request.body.reason.trim() : ''
+  if (reason.length < 5 || reason.length > 200) {
+    return response.status(400).json({ error: 'Alasan pembatalan wajib diisi, 5 sampai 200 karakter.' })
+  }
+  if (/@|(?:\+?62|0)\s?[\d\s().-]{8,}|\b(alamat|address|jalan|jl\.?|street|road)\b/i.test(reason)) {
+    return response.status(400).json({ error: 'Jangan sertakan email, alamat, atau nomor telepon dalam alasan pembatalan.' })
+  }
+  const orderId = Number(request.params.id)
+  if (!Number.isSafeInteger(orderId) || orderId < 1) return response.status(404).json({ error: 'Order not found.' })
+  const order = database.prepare(`
+    SELECT id, order_number AS orderNumber, payment_status AS paymentStatus,
+      fulfillment_status AS fulfillmentStatus, shipping_status AS shippingStatus,
+      tracking_number AS trackingNumber, tracking_id AS trackingId,
+      refund_status AS refundStatus
+    FROM orders WHERE id = ?
+  `).get(orderId)
+  if (!order) return response.status(404).json({ error: 'Order not found.' })
+  if (!canCancelPaidOrder(order)) {
+    return response.status(409).json({
+      error: 'Pesanan hanya dapat dibatalkan sebelum dikirim dan jika resi aktif dapat dibatalkan.',
+    })
+  }
+  if (paidCancellationsInProgress.has(orderId)) {
+    return response.status(409).json({ error: 'Pembatalan pesanan sedang diproses.' })
+  }
+
+  paidCancellationsInProgress.add(orderId)
+  try {
+    if (order.trackingNumber && shippingProvider === 'biteship') {
+      try {
+        await cancelBiteshipOrder(order.trackingId, reason, { config: shippingConfig })
+      } catch (error) {
+        console.error('Biteship shipment cancellation failed.', {
+          orderId,
+          httpStatus: error.httpStatus ?? error.status ?? null,
+        })
+        return response.status(502).json({
+          error: error.message || 'Resi Biteship belum berhasil dibatalkan. Status pesanan di toko tidak berubah.',
+        })
+      }
+    }
+
+    const restoredItems = database.transaction(() => {
+      const updated = database.prepare(`
+        UPDATE orders SET fulfillment_status = 'cancelled', refund_status = 'pending_manual'
+        WHERE id = ? AND payment_status = 'paid'
+          AND fulfillment_status IN ('processing', 'packed')
+          AND (shipping_status IS NULL OR shipping_status NOT IN ('picked_up', 'in_transit', 'delivered', 'returned'))
+          AND refund_status IS NULL
+      `).run(orderId)
+      if (!updated.changes) return null
+      const count = restoreReservedOrderStock(orderId)
+      recordAdminAudit(request, 'order_cancelled_paid', 'order', orderId, {
+        reason,
+        orderNumber: order.orderNumber,
+      })
+      return count
+    })()
+    if (restoredItems === null) {
+      return response.status(409).json({ error: 'Pesanan sudah berubah atau sudah dibatalkan.' })
+    }
+    response.json({
+      success: true,
+      paymentStatus: 'paid',
+      fulfillmentStatus: 'cancelled',
+      refundStatus: 'pending_manual',
+      restoredItems,
+    })
+  } finally {
+    paidCancellationsInProgress.delete(orderId)
+  }
+}))
+
 app.patch('/api/admin/orders/:id/shipment', requireAdmin, asyncRoute(async (request, response) => {
   for (const field of ['carrier', 'trackingNumber', 'trackingUrl']) {
     if (request.body[field] !== undefined && typeof request.body[field] !== 'string') {
@@ -2561,6 +2689,9 @@ app.patch('/api/admin/orders/:id/shipment', requireAdmin, asyncRoute(async (requ
     }
   }
   const orderId = Number(request.params.id)
+  if (paidCancellationsInProgress.has(orderId)) {
+    return response.status(409).json({ error: 'Pembatalan pesanan sedang diproses.' })
+  }
   const existing = database.prepare(`
     SELECT fulfillment_status AS fulfillmentStatus, shipping_rate_id AS shippingRateId,
       courier_code AS courierCode, tracking_number AS trackingNumber
@@ -2643,6 +2774,9 @@ app.patch('/api/admin/orders/:id', requireAdmin, (request, response) => {
     cancelled: [],
   }
   const orderId = Number(request.params.id)
+  if (paidCancellationsInProgress.has(orderId)) {
+    return response.status(409).json({ error: 'Pembatalan pesanan sedang diproses.' })
+  }
   const previous = database.prepare(`
     SELECT fulfillment_status AS fulfillmentStatus, tracking_number AS trackingNumber, tracking_url AS trackingUrl
     FROM orders WHERE id = ?

@@ -285,6 +285,18 @@ const formatPrice = (price, currency = 'IDR') =>
     maximumFractionDigits: 0,
   }).format(price)
 
+const productReadinessLabels = {
+  name: 'Nama produk',
+  price: 'Harga',
+  category: 'Kategori',
+  description: 'Deskripsi',
+  weight_grams: 'Berat paket',
+  length_cm: 'Panjang paket',
+  width_cm: 'Lebar paket',
+  height_cm: 'Tinggi paket',
+  stock: 'Stok minimal satu ukuran',
+}
+
 const getAdminOrderCategory = (order) => {
   if (['cancelled', 'expired', 'failed'].includes(order.paymentStatus) || order.fulfillmentStatus === 'cancelled') {
     return 'cancelled'
@@ -1895,9 +1907,9 @@ function App() {
     ].flatMap(([field, label]) => {
       const value = Number(productDraft[field])
       const maximum = field === 'weightGrams' ? 1000000 : 500
-      return Number.isSafeInteger(value) && value >= 1 && value <= maximum
+      return Number.isSafeInteger(value) && value >= 0 && value <= maximum
         ? []
-        : [[field, `${label} is required and must be a whole number.`]]
+        : [[field, `${label} must be a whole number from 0 to ${maximum}.`]]
     }))
     setProductPackageErrors(packageErrors)
     if (Object.keys(packageErrors).length) return
@@ -2239,6 +2251,35 @@ function App() {
         ? { ...item, paymentStatus: 'cancelled', fulfillmentStatus: 'cancelled' }
         : item))
       setCmsNotice(`Order ${order.orderNumber} was cancelled and its reservation released.`)
+    } catch (requestError) {
+      setCmsError(requestError.message)
+    } finally {
+      setCmsSaving(false)
+    }
+  }
+
+  const cancelPaidOrder = async (order) => {
+    const reason = window.prompt(`Alasan pembatalan pesanan ${order.orderNumber} (5–200 karakter):`)
+    if (reason === null) return
+    const normalizedReason = reason.trim()
+    if (normalizedReason.length < 5 || normalizedReason.length > 200) {
+      setCmsError('Alasan pembatalan wajib diisi, 5 sampai 200 karakter.')
+      return
+    }
+    if (!window.confirm(`Batalkan pesanan ${order.orderNumber}? Resi akan dibatalkan terlebih dahulu bila tersedia. Pengembalian dana tidak otomatis dan harus diproses manual di dashboard Midtrans.`)) return
+
+    setCmsSaving(true)
+    setCmsError('')
+    setCmsNotice('')
+    try {
+      const result = await requestJSON(`/api/admin/orders/${order.id}/cancel-paid`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: normalizedReason }),
+      })
+      setAdminOrders((current) => current.map((item) => item.id === order.id
+        ? { ...item, ...result, canCancelPaid: false }
+        : item))
+      setCmsNotice(`Pesanan ${order.orderNumber} dibatalkan. Pengembalian dana perlu diproses manual di Midtrans.`)
     } catch (requestError) {
       setCmsError(requestError.message)
     } finally {
@@ -3223,11 +3264,18 @@ function App() {
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium">{product.name}</p>
                               <p className="mt-1 text-xs text-[#8A8A86]">{product.category} · {product.audience} · {formatPrice(product.price)}</p>
-                              <p className="mt-1 text-[10px] uppercase tracking-[0.18em]">{product.isActive ? 'Live' : 'Hidden'}</p>
-                              {(!product.weightGrams || !product.lengthCm || !product.widthCm || !product.heightCm) && (
-                                <span className="mt-2 inline-flex border border-[#B3261E]/30 bg-[#B3261E]/5 px-2 py-1 text-[10px] uppercase tracking-[0.12em] text-[#B3261E]">
-                                  Lengkapi data paket
-                                </span>
+                              <p className="mt-1 text-[10px] uppercase tracking-[0.18em]">
+                                {product.missingFields?.length
+                                  ? 'Belum siap tayang'
+                                  : product.isActive ? 'Live' : 'Hidden'}
+                              </p>
+                              {!!product.missingFields?.length && (
+                                <div className="mt-2 max-w-md border border-[#9A6700]/30 bg-[#9A6700]/5 px-3 py-2 text-[#79612C]">
+                                  <p className="text-[10px] uppercase tracking-[0.12em]">Belum siap tayang</p>
+                                  <p className="mt-1 text-xs">
+                                    Kurang: {product.missingFields.map((field) => productReadinessLabels[field] || field).join(', ')}.
+                                  </p>
+                                </div>
                               )}
                             </div>
                             <div className="flex gap-2">
@@ -3236,7 +3284,9 @@ function App() {
                               <button type="button" className="border border-[#D8D8D4] bg-white px-3 py-2 text-[10px] uppercase tracking-[0.15em]" onClick={() => {
                                 if (product.isActive && !window.confirm(`Hide "${product.name}" from the storefront?`)) return
                                 toggleProductActive(product)
-                              }}>{product.isActive ? 'Hide' : 'Publish'}</button>
+                              }} disabled={!product.isActive && !!product.missingFields?.length}>
+                                {product.isActive ? 'Hide' : product.missingFields?.length ? 'Belum siap tayang' : 'Publish'}
+                              </button>
                             </div>
                             <div className="basis-full border-t border-[#E9E9E6] pt-3">
                               <p className="mb-3 nav-label text-[#686864]">Inventory</p>
@@ -3293,26 +3343,26 @@ function App() {
                         </div>
                         {editingProductId && <button type="button" className="text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]" onClick={resetProductDraft}>Clear</button>}
                       </div>
-                      <CmsField label="Product name" value={productDraft.name} onChange={(value) => setProductValue('name', value)} required />
+                      <CmsField label="Product name" value={productDraft.name} onChange={(value) => setProductValue('name', value)} />
                       <div className="grid gap-4 sm:grid-cols-2">
-                        <CmsField label="Price (IDR)" type="number" value={productDraft.price} onChange={(value) => setProductValue('price', value)} required />
-                        <CmsField label="Category" value={productDraft.category} onChange={(value) => setProductValue('category', value)} required />
+                        <CmsField label="Price (IDR)" type="number" value={productDraft.price} onChange={(value) => setProductValue('price', value)} />
+                        <CmsField label="Category" value={productDraft.category} onChange={(value) => setProductValue('category', value)} />
                         <CmsField label="Color" value={productDraft.color} onChange={(value) => setProductValue('color', value)} required />
                         <CmsField label="Material" value={productDraft.material} onChange={(value) => setProductValue('material', value)} required />
                         <div>
-                          <CmsField label="Package weight (grams)" type="number" value={productDraft.weightGrams} onChange={(value) => setProductValue('weightGrams', value)} required />
+                          <CmsField label="Package weight (grams)" type="number" value={productDraft.weightGrams} onChange={(value) => setProductValue('weightGrams', value)} />
                           {productPackageErrors.weightGrams && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.weightGrams}</p>}
                         </div>
                         <div>
-                          <CmsField label="Package length (cm)" type="number" value={productDraft.lengthCm} onChange={(value) => setProductValue('lengthCm', value)} required />
+                          <CmsField label="Package length (cm)" type="number" value={productDraft.lengthCm} onChange={(value) => setProductValue('lengthCm', value)} />
                           {productPackageErrors.lengthCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.lengthCm}</p>}
                         </div>
                         <div>
-                          <CmsField label="Package width (cm)" type="number" value={productDraft.widthCm} onChange={(value) => setProductValue('widthCm', value)} required />
+                          <CmsField label="Package width (cm)" type="number" value={productDraft.widthCm} onChange={(value) => setProductValue('widthCm', value)} />
                           {productPackageErrors.widthCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.widthCm}</p>}
                         </div>
                         <div>
-                          <CmsField label="Package height (cm)" type="number" value={productDraft.heightCm} onChange={(value) => setProductValue('heightCm', value)} required />
+                          <CmsField label="Package height (cm)" type="number" value={productDraft.heightCm} onChange={(value) => setProductValue('heightCm', value)} />
                           {productPackageErrors.heightCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.heightCm}</p>}
                         </div>
                         <label className="block"><span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Audience</span><select value={productDraft.audience} onChange={(event) => setProductValue('audience', event.target.value)} className="w-full border-b border-[#D8D8D4] bg-transparent py-3 text-sm"><option value="women">Women</option><option value="men">Men</option><option value="unisex">Unisex</option></select></label>
@@ -3452,6 +3502,11 @@ function App() {
                                   {['pending', 'sandbox_pending'].includes(order.paymentStatus) && order.fulfillmentStatus === 'processing' && (
                                     <button type="button" disabled={cmsSaving} className="mt-2 block border border-[#B3261E]/30 px-3 py-2 text-[9px] uppercase tracking-[0.12em] text-[#B3261E] disabled:opacity-50" onClick={() => cancelUnpaidOrder(order)}>Batalkan</button>
                                   )}
+                                  {order.canCancelPaid && (
+                                    <button type="button" disabled={cmsSaving} className="mt-2 block border border-[#B3261E]/30 px-3 py-2 text-[9px] uppercase tracking-[0.12em] text-[#B3261E] disabled:opacity-50" onClick={() => cancelPaidOrder(order)}>
+                                      Batalkan pesanan
+                                    </button>
+                                  )}
                                   {order.paymentStatus === 'paid' && <p className="mt-2 max-w-48 text-[10px] text-[#686864]">Pengembalian dana diproses manual di Midtrans.</p>}
                                 </td>
                               </tr>
@@ -3483,6 +3538,7 @@ function App() {
                                         <div className="space-y-2 text-sm">
                                           <div className="flex justify-between gap-4"><span className="text-[#686864]">Method</span><span className="capitalize">{order.paymentMethod}</span></div>
                                           <div className="flex justify-between gap-4"><span className="text-[#686864]">Payment status</span><span>{order.paymentStatus}</span></div>
+                                          {order.refundStatus && <div className="flex justify-between gap-4"><span className="text-[#686864]">Refund status</span><span>{order.refundStatus === 'pending_manual' ? 'Perlu diproses manual' : order.refundStatus}</span></div>}
                                           <div className="flex justify-between gap-4"><span className="text-[#686864]">Subtotal</span><span>{formatPrice(order.subtotal, order.currencyCode || 'IDR')}</span></div>
                                           <div className="flex justify-between gap-4"><span className="text-[#686864]">Shipping</span><span>{order.shipping === 0 ? 'Free' : formatPrice(order.shipping, order.currencyCode || 'IDR')}</span></div>
                                           <div className="flex justify-between gap-4 border-t border-[#D8D8D4] pt-2 font-medium"><span>Total</span><span>{formatPrice(order.total, order.currencyCode || 'IDR')}</span></div>
