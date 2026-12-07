@@ -1280,7 +1280,10 @@ function App() {
     const pageDescription = rawDescription.length > 160
       ? `${rawDescription.slice(0, 157).trimEnd()}...`
       : rawDescription
-    const shareImage = productPage?.gallery?.[0] || DEFAULT_SHARE_IMAGE
+    const shareImage = new URL(
+      productPage?.gallery?.[0] || DEFAULT_SHARE_IMAGE,
+      window.location.origin,
+    ).href
     const setMetaContent = (selector, content) => {
       const element = document.querySelector(selector)
       if (element) element.setAttribute('content', content)

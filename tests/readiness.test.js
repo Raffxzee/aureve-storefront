@@ -395,16 +395,87 @@ async function getAvailablePort() {
 }
 
 async function waitForApi() {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  const deadline = Date.now() + 15000
+  let lastHealthCheckError
+  while (Date.now() < deadline) {
     if (serverProcess.exitCode !== null) throw new Error(`API exited during startup:\n${serverOutput}`)
     try {
-      const response = await fetch(`${apiUrl}/api/health`)
+      const response = await fetch(`${apiUrl}/api/health`, {
+        signal: AbortSignal.timeout(2000),
+      })
       if (response.ok) return
-    } catch {
-      await delay(50)
+    } catch (error) {
+      lastHealthCheckError = error
     }
+    if (serverProcess.exitCode !== null) throw new Error(`API exited during startup:\n${serverOutput}`)
+    await delay(Math.min(50, Math.max(0, deadline - Date.now())))
   }
-  throw new Error(`API did not start in time:\n${serverOutput}`)
+  throw new Error(`API did not start in time:\n${serverOutput}${lastHealthCheckError ? `Health check: ${lastHealthCheckError.message}` : ''}`)
+}
+
+async function stopServer() {
+  if (!serverProcess) return
+
+  const child = serverProcess
+  if (child.exitCode === null && child.signalCode === null) {
+    let resolveExit
+    const exited = new Promise((resolvePromise) => {
+      resolveExit = resolvePromise
+      child.once('exit', resolvePromise)
+    })
+    child.kill('SIGTERM')
+    const gracefulExit = await Promise.race([
+      exited.then(() => true),
+      delay(3000).then(() => false),
+    ])
+    if (!gracefulExit && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+      await exited
+    }
+    child.removeListener('exit', resolveExit)
+  }
+  child.stdout?.destroy()
+  child.stderr?.destroy()
+}
+
+async function closeTestServers() {
+  if (shippingServer?.listening) {
+    shippingServer.closeAllConnections?.()
+    await new Promise((resolveClose, rejectClose) => {
+      shippingServer.close((error) => error ? rejectClose(error) : resolveClose())
+    })
+  }
+  if (smtpServer?.listening) {
+    for (const socket of smtpSockets) socket.destroy()
+    await new Promise((resolveClose, rejectClose) => {
+      smtpServer.close((error) => error ? rejectClose(error) : resolveClose())
+    })
+  }
+}
+
+async function cleanupTestResources() {
+  await stopServer()
+  await closeTestServers()
+  if (testDirectory) await rm(testDirectory, { recursive: true, force: true })
+}
+
+process.once('exit', () => {
+  if (serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
+    serverProcess.kill('SIGKILL')
+  }
+})
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    const exitCode = signal === 'SIGINT' ? 130 : 143
+    cleanupTestResources().then(
+      () => process.exit(exitCode),
+      (error) => {
+        console.error('Test cleanup failed:', error)
+        process.exit(exitCode)
+      },
+    )
+  })
 }
 
 async function waitForEmail(predicate) {
@@ -598,32 +669,29 @@ before(async () => {
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  serverProcess.stdout.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
-  serverProcess.stderr.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
-  await waitForApi()
-  const database = new Database(resolve(testDirectory, 'app.sqlite'))
-  database.prepare(`
-    UPDATE products SET weight_grams = 1000, length_cm = 30, width_cm = 20, height_cm = 10,
-      description = CASE WHEN description = '' THEN 'A readiness test product description.' ELSE description END
-  `).run()
-  database.close()
-})
+  try {
+    serverProcess.stdout.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
+    serverProcess.stderr.setEncoding('utf8').on('data', (chunk) => { serverOutput += chunk })
+    await waitForApi()
+    const database = new Database(resolve(testDirectory, 'app.sqlite'))
+    database.prepare(`
+      UPDATE products SET weight_grams = 1000, length_cm = 30, width_cm = 20, height_cm = 10,
+        description = CASE WHEN description = '' THEN 'A readiness test product description.' ELSE description END
+    `).run()
+    database.close()
+  } catch (error) {
+    try {
+      await cleanupTestResources()
+    } catch (cleanupError) {
+      console.error('Test setup cleanup failed:', cleanupError)
+    }
+    throw error
+  }
+}, { timeout: 30000 })
 
 after(async () => {
-  if (serverProcess && serverProcess.exitCode === null) {
-    serverProcess.kill('SIGTERM')
-    await Promise.race([
-      new Promise((resolveExit) => serverProcess.once('exit', resolveExit)),
-      delay(3000),
-    ])
-  }
-  if (shippingServer) await new Promise((resolveClose) => shippingServer.close(resolveClose))
-  if (smtpServer) {
-    for (const socket of smtpSockets) socket.destroy()
-    await new Promise((resolveClose) => smtpServer.close(resolveClose))
-  }
-  if (testDirectory) await rm(testDirectory, { recursive: true, force: true })
-})
+  await cleanupTestResources()
+}, { timeout: 15000 })
 
 test('unknown API paths return a JSON 404 response', async () => {
   for (const path of ['/api/', '/api/unknown']) {

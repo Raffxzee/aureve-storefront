@@ -17,22 +17,33 @@ test('Nginx redirects forwarded HTTP, serves allowed SPA paths, and rejects unkn
   assert.match(config, /font-src 'self' https:\/\/fonts\.gstatic\.com/)
 })
 
-test('security headers have a single Nginx source and are not duplicated by Express', async () => {
+test('security headers are not set by Express and are repeated for cache locations', async () => {
   const [config, server] = await Promise.all([
     readFile(resolve(projectDirectory, 'nginx.conf'), 'utf8'),
     readFile(resolve(projectDirectory, 'server/index.js'), 'utf8'),
   ])
-  for (const header of [
-    'Strict-Transport-Security',
-    'Content-Security-Policy',
-    'X-Frame-Options',
-    'X-Content-Type-Options',
-    'Referrer-Policy',
-    'Permissions-Policy',
-  ]) {
-    const declarations = config.match(new RegExp(`add_header ${header.replaceAll('-', '\\-')}\\b`, 'g')) || []
-    assert.equal(declarations.length, 1, `${header} should be declared once in Nginx`)
+  const securityHeaders = [
+    ['Strict-Transport-Security', 'max-age=31536000; includeSubDomains'],
+    ['Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'self';"],
+    ['X-Frame-Options', 'SAMEORIGIN'],
+    ['X-Content-Type-Options', 'nosniff'],
+    ['Referrer-Policy', 'strict-origin-when-cross-origin'],
+    ['Permissions-Policy', 'camera=(), microphone=(), geolocation=()'],
+  ]
+  for (const [header] of securityHeaders) {
+    const declarations = config.match(new RegExp(`^ {2}add_header ${header.replaceAll('-', '\\-')}\\b`, 'gm')) || []
+    assert.equal(declarations.length, 1, `${header} should have one server-level declaration`)
     assert.equal(server.includes(header), false, `${header} should not also be set by Express`)
+  }
+
+  const locationBlocks = [...config.matchAll(/^[ \t]{2}location\b[^{]*\{([\s\S]*?)^[ \t]{2}\}/gm)]
+    .map(([, block]) => block)
+    .filter((block) => /add_header\b/.test(block))
+  assert.equal(locationBlocks.length, 5)
+  for (const block of locationBlocks) {
+    for (const [header, value] of securityHeaders) {
+      assert.match(block, new RegExp(`add_header ${header.replaceAll('-', '\\-')} "${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" always;`))
+    }
   }
 })
 
@@ -52,4 +63,36 @@ test('font loading and default SEO metadata are declared in the document head', 
   assert.match(html, /property="og:image"/)
   assert.match(html, /name="twitter:card"/)
   assert.match(html, /<script type="application\/ld\+json" id="aureve-jsonld"/)
+})
+
+test('homepage hero is eager and high priority while responsive images default to lazy loading', async () => {
+  const app = await readFile(resolve(projectDirectory, 'src/App.jsx'), 'utf8')
+  const hero = app.match(/<section className="relative h-\[92vh\][\s\S]*?<ResponsiveImage\b[^>]*\/>/)?.[0]
+  assert.ok(hero, 'the first home section should contain the hero image')
+  assert.match(hero, /loading="eager"/)
+  assert.match(hero, /fetchPriority="high"/)
+  assert.match(app, /loading = 'lazy'/)
+})
+
+test('product share images are absolute and sitemap URLs match product canonicals', async () => {
+  const [app, server] = await Promise.all([
+    readFile(resolve(projectDirectory, 'src/App.jsx'), 'utf8'),
+    readFile(resolve(projectDirectory, 'server/index.js'), 'utf8'),
+  ])
+  assert.match(app, /const canonicalUrl = productPage[\s\S]*?\$\{window\.location\.origin\}\/\?product=\$\{encodeURIComponent\(productPage\.id\)\}/)
+  assert.match(app, /const shareImage = new URL\([\s\S]*?window\.location\.origin,[\s\S]*?\)\.href/)
+  assert.match(app, /setMetaContent\('meta\[property="og:image"\]', shareImage\)/)
+  assert.match(server, /`\s*<url><loc>\$\{baseUrl\}\/\?product=\$\{id\}<\/loc><\/url>`/)
+  assert.match(server, /const baseUrl = getPublicSiteBaseUrl\(request\)/)
+})
+
+test('asset and HTML cache policies retain security headers in every cache location', async () => {
+  const config = await readFile(resolve(projectDirectory, 'nginx.conf'), 'utf8')
+  assert.match(config, /location \^~ \/assets\/ \{[\s\S]*?add_header Cache-Control "public, max-age=31536000, immutable" always;[\s\S]*?try_files \$uri =404;/)
+  assert.match(config, /location ~\* \\[\s\S]*?add_header Cache-Control "public, max-age=604800" always;[\s\S]*?try_files \$uri =404;/)
+  assert.doesNotMatch(config, /expires (?:1y|7d);/)
+  for (const path of ['/', '/admin', '/index.html']) {
+    const escapedPath = path.replaceAll('/', '\\/')
+    assert.match(config, new RegExp(`location = ${escapedPath} \\{[\\s\\S]*?add_header Cache-Control "no-cache" always;[\\s\\S]*?try_files \\/index\\.html =404;`))
+  }
 })
