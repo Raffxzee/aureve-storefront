@@ -90,8 +90,20 @@ test('customer account, purchase, password recovery, admin tracking, and guest a
 
   await page.getByRole('button', { name: 'Women', exact: true }).first().click()
   await page.getByRole('button', { name: 'Sculpted Wool Blazer', exact: true }).last().click()
+  await expect(page).toHaveURL(/\/\?product=1$/)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Sculpted Wool Blazer' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^XS, Habis$/ })).toBeDisabled()
+  await expect(page.getByRole('button', { name: /^M,/ })).toHaveAttribute('aria-pressed', 'false')
   await page.getByRole('button', { name: /^M,/ }).click()
+  await expect(page.getByRole('button', { name: /^M,/ })).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: 'Tambahkan ke bag' }).click()
+  await expect(page.getByRole('heading', { name: '1 item' })).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Buka bag, 1 item' })).toBeVisible()
+  await page.getByRole('button', { name: 'Buka bag, 1 item' }).click()
+  await expect(page.getByRole('heading', { name: '1 item' })).toBeVisible()
+  await expect(page.getByText('Ukuran M')).toBeVisible()
   await page.getByRole('button', { name: 'Lanjut ke checkout' }).click()
 
   await page.getByLabel('Nama depan').fill('E2E')
@@ -156,13 +168,30 @@ test('customer account, purchase, password recovery, admin tracking, and guest a
     })
   })
 
+  const checkoutResponsePromise = page.waitForResponse((response) => (
+    response.url().endsWith('/api/checkout') && response.request().method() === 'POST'
+  ))
   await page.getByRole('button', { name: 'Bayar sekarang' }).click()
+  const checkoutResponse = await checkoutResponsePromise
+  const orderStatusCookie = (await checkoutResponse.allHeaders())['set-cookie']
+  expect(orderStatusCookie).toMatch(/aureve_order_status=/i)
+  expect(orderStatusCookie).toMatch(/HttpOnly/i)
+  expect(orderStatusCookie).toMatch(/Path=\/api/i)
+  expect(orderStatusCookie).toMatch(/SameSite=Lax/i)
   await page.getByRole('button', { name: 'Bayar di sandbox' }).click()
   await expect(page.getByRole('heading', { name: 'Pembayaran diterima' })).toBeVisible()
   await expect(page.getByText(`Nomor pesanan · ${orderNumber}`)).toBeVisible()
+  expect(await page.evaluate(() => window.sessionStorage.getItem('aureve_order_status_token'))).toBeNull()
+  const customerOrders = await page.request.get(`${runtime.apiURL}/api/orders`)
+  expect(customerOrders.status()).toBe(200)
+  expect((await customerOrders.json()).orders.some((order) => order.orderNumber === orderNumber)).toBe(true)
 
   await page.getByRole('button', { name: `Account for ${customerName}` }).click()
   await page.getByRole('button', { name: 'Sign out' }).click()
+  const loggedOutOrders = await page.request.get(`${runtime.apiURL}/api/orders`)
+  expect(loggedOutOrders.status()).toBe(401)
+  const loggedOutOrderStatus = await page.request.post(`${runtime.apiURL}/api/order-status`)
+  expect(loggedOutOrderStatus.status()).toBe(400)
   await page.getByRole('button', { name: 'Account', exact: true }).click()
   await page.getByRole('button', { name: 'Forgot password?' }).click()
   await page.getByLabel('Email address').fill(customerEmail)
@@ -203,4 +232,84 @@ test('customer account, purchase, password recovery, admin tracking, and guest a
   expect(guestResponse.status()).toBe(401)
   await guestContext.close()
   await adminContext.close()
+})
+
+test('product pages update metadata and emit stock-free JSON-LD with sitemap URLs', async ({ page }) => {
+  await page.goto(`${runtime.baseURL}/?product=1`)
+  await expect(page.getByRole('heading', { name: 'Sculpted Wool Blazer' })).toBeVisible()
+  await expect(page).toHaveTitle('Sculpted Wool Blazer | AUREVÉ')
+  await expect(page.locator('meta[name="description"]')).toHaveAttribute('content', 'A considered test product.')
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', `${runtime.baseURL}/?product=1`)
+
+  const structuredProduct = await page.locator('#aureve-jsonld').evaluate((element) => JSON.parse(element.textContent))
+  expect(structuredProduct['@type']).toBe('Product')
+  expect(structuredProduct.name).toBe('Sculpted Wool Blazer')
+  expect(structuredProduct.offers.priceCurrency).toBe('IDR')
+  expect(structuredProduct.offers.availability).toMatch(/^https:\/\/schema\.org\/(?:InStock|OutOfStock)$/)
+  expect(structuredProduct.stockBySize).toBeUndefined()
+  expect(structuredProduct.offers.inventoryLevel).toBeUndefined()
+  expect(structuredProduct.offers.quantity).toBeUndefined()
+
+  const sitemapResponse = await page.request.get(`${runtime.apiURL}/sitemap.xml`)
+  expect(sitemapResponse.ok()).toBe(true)
+  expect(await sitemapResponse.text()).toContain('/?product=1')
+
+  const productImages = await page.locator('img').evaluateAll((images) => images.map((image) => ({
+    srcset: image.getAttribute('srcset'),
+    sizes: image.getAttribute('sizes'),
+    width: image.getAttribute('width'),
+    height: image.getAttribute('height'),
+  })))
+  expect(productImages.length).toBeGreaterThan(0)
+  for (const image of productImages) {
+    expect(image.srcset).toBeTruthy()
+    expect(image.sizes).toBeTruthy()
+    expect(Number(image.width)).toBeGreaterThan(0)
+    expect(Number(image.height)).toBeGreaterThan(0)
+  }
+})
+
+test('mobile quick add is visible, touchable, and requires a size selection', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(runtime.baseURL)
+  expect(await page.locator('html').getAttribute('lang')).toBe('id')
+  const menuButton = page.getByRole('button', { name: 'Buka navigasi' })
+  await menuButton.click()
+  const mobileMenu = page.getByRole('dialog', { name: 'Navigasi seluler' })
+  await expect(mobileMenu).toBeFocused()
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'true')
+  await page.keyboard.press('Escape')
+  await expect(menuButton).toBeFocused()
+  await expect(menuButton).toHaveAttribute('aria-expanded', 'false')
+
+  const undersizedTargets = await page.locator('button, a:not(.skip-link)').evaluateAll((elements) => (
+    elements.filter((element) => {
+      const style = window.getComputedStyle(element)
+      const bounds = element.getBoundingClientRect()
+      return style.display !== 'none'
+        && bounds.width > 0
+        && (bounds.width < 44 || bounds.height < 44)
+    }).map((element) => `${element.tagName.toLowerCase()}: ${element.textContent.trim()}`)
+  ))
+  expect(undersizedTargets).toEqual([])
+
+  const quickAddButton = page.getByRole('button', { name: 'Quick add' }).first()
+  await expect(quickAddButton).toBeVisible()
+  await quickAddButton.scrollIntoViewIfNeeded()
+  const centerHit = await quickAddButton.evaluate((button) => {
+    const bounds = button.getBoundingClientRect()
+    const target = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+    return { isButton: target === button, target: target?.outerHTML }
+  })
+  expect(centerHit.isButton, `Quick Add center hit ${centerHit.target}`).toBe(true)
+  await expect(quickAddButton).toHaveCSS('min-height', '44px')
+  await quickAddButton.click()
+  const sizeDialog = page.getByRole('dialog', { name: /Sculpted Wool Blazer/ })
+  await expect(sizeDialog).toBeVisible()
+  await expect(sizeDialog.getByRole('button', { name: /^M,/ })).toHaveAttribute('aria-pressed', 'false')
+  await expect(sizeDialog.getByRole('button', { name: /^XS, Habis$/ })).toBeDisabled()
+  await expect(sizeDialog.getByRole('button', { name: 'Tambahkan ke bag' })).toBeDisabled()
+  await sizeDialog.getByRole('button', { name: /^M,/ }).click()
+  await sizeDialog.getByRole('button', { name: 'Tambahkan ke bag' }).click()
+  await expect(page.getByRole('heading', { name: '1 item' })).toBeVisible()
 })

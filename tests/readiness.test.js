@@ -625,6 +625,14 @@ after(async () => {
   if (testDirectory) await rm(testDirectory, { recursive: true, force: true })
 })
 
+test('unknown API paths return a JSON 404 response', async () => {
+  for (const path of ['/api/', '/api/unknown']) {
+    const result = await request(path)
+    assert.equal(result.response.status, 404)
+    assert.deepEqual(result.body, { error: 'Not found.' })
+  }
+})
+
 test('email verification, password reset, admin audit log, and database backup work', async () => {
   const email = 'readiness-check@example.com'
   const initialPassword = 'first-password-123'
@@ -834,12 +842,44 @@ test('email verification, password reset, admin audit log, and database backup w
   const setInventory = await request('/api/admin/products/1/inventory', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-    body: JSON.stringify({ stockBySize: { XS: 0, S: 2, M: 0, L: 0 }, expectedStockBySize: { XS: 0, S: 0, M: 0, L: 0 } }),
+    body: JSON.stringify({ stockBySize: { XS: 3, S: 2, M: 0, L: 0 }, expectedStockBySize: { XS: 0, S: 0, M: 0, L: 0 } }),
   })
   assert.equal(setInventory.response.status, 200)
   assert.equal(setInventory.body.product.stockBySize.S, 2)
   const completeBlazer = await request('/api/products')
-  assert.ok(completeBlazer.body.products.some((product) => product.id === 1))
+  const publicBlazer = completeBlazer.body.products.find((product) => product.id === 1)
+  assert.ok(publicBlazer)
+  assert.deepEqual(publicBlazer.stockBySize, { XS: 'available', S: 'low', M: 'out', L: 'out' })
+  assert.ok(Object.values(publicBlazer.stockBySize).every((availability) => (
+    ['available', 'low', 'out'].includes(availability)
+  )))
+  for (const field of [
+    'unitsSold', 'units_sold', 'weightGrams', 'weight_grams', 'lengthCm', 'length_cm',
+    'widthCm', 'width_cm', 'heightCm', 'height_cm',
+  ]) {
+    assert.equal(Object.hasOwn(publicBlazer, field), false, `Public product must omit ${field}`)
+  }
+  assert.equal(Object.values(publicBlazer.stockBySize).some((quantity) => typeof quantity === 'number'), false)
+
+  const adminProductsWithStock = await request('/api/admin/products', { headers: { Cookie: adminCookie } })
+  const adminBlazer = adminProductsWithStock.body.products.find((product) => product.id === 1)
+  assert.equal(typeof adminBlazer.unitsSold, 'number')
+  assert.equal(adminBlazer.weightGrams, 1000)
+  assert.equal(adminBlazer.lengthCm, 30)
+  assert.equal(adminBlazer.widthCm, 20)
+  assert.equal(adminBlazer.heightCm, 10)
+  assert.equal(adminBlazer.stockBySize.XS, 3)
+  assert.equal(adminBlazer.stockBySize.S, 2)
+  assert.equal(typeof adminBlazer.isFeatured, 'boolean')
+  const sitemapResponse = await fetch(`${apiUrl}/sitemap.xml`)
+  const sitemap = await sitemapResponse.text()
+  assert.equal(sitemapResponse.status, 200)
+  assert.match(sitemap, new RegExp(`<loc>${apiUrl}/</loc>`))
+  assert.match(sitemap, new RegExp(`<loc>${apiUrl}/\\?product=1</loc>`))
+  assert.doesNotMatch(sitemap, /view=(collection|journal)/)
+  const robotsResponse = await fetch(`${apiUrl}/robots.txt`)
+  const robots = await robotsResponse.text()
+  assert.match(robots, new RegExp(`Sitemap: ${apiUrl}/sitemap\\.xml`))
 
   const checkoutBody = {
     items: [{ id: 1, size: 'S', quantity: 2 }],
@@ -862,10 +902,10 @@ test('email verification, password reset, admin audit log, and database backup w
     shippingPrice: 0,
     paymentMethod: 'sandbox',
   }
-  const productForEdit = completeBlazer.body.products.find((product) => product.id === 1)
+  const productForEdit = adminBlazer
   const editableProduct = Object.fromEntries([
     'name', 'price', 'category', 'color', 'material', 'audience', 'sizes', 'gallery',
-    'description', 'weightGrams', 'lengthCm', 'widthCm', 'heightCm',
+    'description', 'weightGrams', 'lengthCm', 'widthCm', 'heightCm', 'isFeatured',
   ].map((field) => [field, productForEdit[field]]))
   const editIncompleteProduct = await request('/api/admin/products/1', {
     method: 'PATCH',
@@ -899,9 +939,12 @@ test('email verification, password reset, admin audit log, and database backup w
     body: JSON.stringify({
       ...editableProduct,
       description: 'A considered wool blazer for everyday wear.',
+      isFeatured: true,
     }),
   })
   assert.equal(restoreCompleteProduct.response.status, 200)
+  const featuredCatalog = await request('/api/products')
+  assert.equal(featuredCatalog.body.products.find((product) => product.id === 1).isFeatured, true)
 
   const shippingRates = await request('/api/shipping/rates', {
     method: 'POST',
@@ -1432,8 +1475,7 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
   assert.equal(resendAlreadySentEmail.response.status, 409)
   const orderStatus = await request('/api/order-status', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: orderStatusToken }),
+    headers: { Cookie: `aureve_order_status=${orderStatusToken}` },
   })
   assert.equal(orderStatus.response.status, 200)
   assert.equal(orderStatus.body.order.paymentStatus, 'paid')
@@ -1443,7 +1485,7 @@ test('Midtrans webhook verifies notifications and applies stock changes once', a
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: 'f'.repeat(64) }),
   })
-  assert.equal(missingOrderStatus.response.status, 404)
+  assert.equal(missingOrderStatus.response.status, 400)
   assert.equal(checkedDatabase.prepare(`
     SELECT quantity FROM product_inventory WHERE product_id = 1 AND size = 'S'
   `).get().quantity, stockBefore + 1)
@@ -1860,10 +1902,14 @@ test('customer and admin tracking endpoints keep Biteship recipient data private
 
   const missingToken = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking')
   assert.equal(missingToken.response.status, 401)
+  const legacyBearerToken = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking', {
+    headers: { Authorization: `Bearer ${guestToken}` },
+  })
+  assert.equal(legacyBearerToken.response.status, 401)
 
   const before = trackingRequestPaths.length
   const customerTracking = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking', {
-    headers: { Authorization: `Bearer ${guestToken}` },
+    headers: { Cookie: `aureve_order_status=${guestToken}` },
   })
   assert.equal(customerTracking.response.status, 200)
   assert.equal(customerTracking.body.tracking.label, 'Dalam perjalanan')
@@ -1872,7 +1918,7 @@ test('customer and admin tracking endpoints keep Biteship recipient data private
   assert.equal(trackingRequestPaths.length, before + 1)
 
   const cachedTracking = await request('/api/orders/AUR-TRACKING-PRIVACY/tracking', {
-    headers: { Authorization: `Bearer ${guestToken}` },
+    headers: { Cookie: `aureve_order_status=${guestToken}` },
   })
   assert.equal(cachedTracking.response.status, 200)
   assert.equal(trackingRequestPaths.length, before + 1)

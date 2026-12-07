@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
 import {
   checkoutShippingFieldMessages,
   getCheckoutShippingValidationErrors,
@@ -58,11 +58,15 @@ import {
   formatTrackingStatus,
   formatTrackingTime,
 } from './trackingFormat.js'
+import { readStoredBag, reconcileStoredBag, writeStoredBag } from './bagStorage.js'
 
 const SHOW_WISHLIST = true
 const FREE_SHIPPING_THRESHOLD = 8000000
 const GUEST_ORDER_CONTACT_KEY = 'aureve_guest_order_contact'
 const ORDER_CONFIRMATION_KEY = 'aureve_order_confirmation'
+const DEFAULT_PAGE_TITLE = 'AUREVÉ | Luxury Fashion'
+const DEFAULT_PAGE_DESCRIPTION = 'AUREVÉ menghadirkan busana pilihan dengan siluet abadi, material berkarakter, dan perhatian pada setiap detail.'
+const DEFAULT_SHARE_IMAGE = 'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=1200&q=80'
 
 function readGuestOrderContact() {
   const storedValue = window.sessionStorage.getItem(GUEST_ORDER_CONTACT_KEY)
@@ -96,173 +100,6 @@ function readOrderConfirmation() {
   }
 }
 
-const initialProductCatalog = [
-  {
-    id: 1,
-    name: 'Sculpted Wool Blazer',
-    price: 6720000,
-    category: 'Outerwear',
-    color: 'Ivory',
-    material: 'Wool blend',
-    sizes: ['XS', 'S', 'M', 'L'],
-    gallery: [
-      'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1496747611176-843222e1e57c?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 2,
-    name: 'Relaxed Leather Trench',
-    price: 8960000,
-    category: 'Outerwear',
-    color: 'Stone',
-    material: 'Italian leather',
-    sizes: ['S', 'M', 'L', 'XL'],
-    gallery: [
-      'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 3,
-    name: 'Tailored Pleat Trousers',
-    price: 3840000,
-    category: 'Tailoring',
-    color: 'Black',
-    material: 'Stretch twill',
-    sizes: ['XS', 'S', 'M', 'L', 'XL'],
-    gallery: [
-      'https://images.unsplash.com/photo-1487412720507-e7ab37603c6f?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1496747611176-843222e1e57c?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 4,
-    name: 'Monochrome Knit Polo',
-    price: 2880000,
-    category: 'Knitwear',
-    color: 'Ash',
-    material: 'Cotton knit',
-    sizes: ['S', 'M', 'L'],
-    gallery: [
-      'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 5,
-    name: 'Woven Cotton Shirt',
-    price: 3360000,
-    category: 'Shirts',
-    color: 'Bone',
-    material: 'Cotton poplin',
-    sizes: ['XS', 'S', 'M', 'L', 'XL'],
-    gallery: [
-      'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1496747611176-843222e1e57c?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 6,
-    name: 'Double Face Wool Coat',
-    price: 10240000,
-    category: 'Outerwear',
-    color: 'Black',
-    material: 'Double-faced wool',
-    sizes: ['S', 'M', 'L'],
-    gallery: [
-      'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1487412720507-e7ab37603c6f?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 7,
-    name: 'Soft Tailored Dress',
-    price: 5120000,
-    category: 'Dresses',
-    color: 'Ecru',
-    material: 'Silk blend',
-    sizes: ['XS', 'S', 'M', 'L'],
-    gallery: [
-      'https://images.unsplash.com/photo-1496747611176-843222e1e57c?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 8,
-    name: 'Structured Leather Tote',
-    price: 4160000,
-    category: 'Accessories',
-    color: 'Black',
-    material: 'Full grain leather',
-    sizes: ['One Size'],
-    gallery: [
-      'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1487412720507-e7ab37603c6f?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1515886657613-9f3515b0c78f?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 9,
-    name: 'Minimal Day Backpack',
-    price: 5440000,
-    category: 'Accessories',
-    color: 'Navy',
-    material: 'Technical canvas',
-    sizes: ['One Size'],
-    gallery: [
-      'https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 10,
-    name: 'Woven Cashmere Scarf',
-    price: 2480000,
-    category: 'Accessories',
-    color: 'Charcoal',
-    material: 'Cashmere blend',
-    sizes: ['One Size'],
-    gallery: [
-      'https://images.unsplash.com/photo-1601924994987-69e26d50dc26?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1606760227091-3dd870d97f1d?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1544923246-77307dd654cb?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 11,
-    name: 'Sculptural Silver Cuff',
-    price: 3040000,
-    category: 'Accessories',
-    color: 'Silver',
-    material: 'Sterling silver',
-    sizes: ['One Size'],
-    gallery: [
-      'https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1617038220319-276d3cfab638?auto=format&fit=crop&w=900&q=80',
-      'https://images.unsplash.com/photo-1611591437281-460bfbe1220a?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-  {
-    id: 12,
-    name: 'Minimal Acetate Sunglasses',
-    price: 2240000,
-    category: 'Accessories',
-    color: 'Black',
-    material: 'Acetate',
-    sizes: ['One Size'],
-    gallery: [
-      'https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=900&q=80',
-    ],
-  },
-]
-
 const navItems = ['New In', 'Women', 'Men', 'Accessories', 'Journal']
 const initialContactDetails = {
   email: 'clientcare@aureve.example',
@@ -271,6 +108,9 @@ const initialContactDetails = {
   phone: '+62 000 0000 0000',
 }
 const sizeOptions = ['XS', 'S', 'M', 'L', 'XL']
+const getAvailabilityLimit = (availability) => (
+  availability === 'available' ? Number.POSITIVE_INFINITY : availability === 'low' ? 2 : 0
+)
 const initialArticles = [
   { id: 'seed-wool', category: 'Materials', title: 'The quiet character of wool', image: 'https://images.unsplash.com/photo-1523381210434-271e8be1f52b?auto=format&fit=crop&w=900&q=80', alt: 'Textured wool garments', excerpt: 'A closer look at the natural texture and lasting character of wool.', body: 'The best materials reveal themselves slowly. Wool holds warmth without weight, texture without noise, and a shape that softens with time. We select fibres for how they feel in the hand and how they become part of a daily wardrobe.' },
   { id: 'seed-between', category: 'Perspective', title: 'Dressing for the in-between', image: 'https://images.unsplash.com/photo-1483985988355-763728e1935b?auto=format&fit=crop&w=900&q=80', alt: 'Contemporary fashion styling', excerpt: 'Thoughtful layers for the days that never fit one forecast.', body: 'An open collar, a light knit, a coat with room to move. Dressing for changing weather is an exercise in balance: pieces that can be added or left behind without losing their point of view.' },
@@ -284,6 +124,51 @@ const formatPrice = (price, currency = 'IDR') =>
     currency,
     maximumFractionDigits: 0,
   }).format(price)
+
+function getResponsiveImageSrcSet(src) {
+  try {
+    const url = new URL(src, window.location.origin)
+    if (url.hostname !== 'images.unsplash.com') return `${src} 1x`
+
+    const sourceWidth = Number(url.searchParams.get('w'))
+    if (!Number.isSafeInteger(sourceWidth) || sourceWidth < 1) return `${src} 1x`
+    const widths = [...new Set([390, 780, sourceWidth].filter((width) => width <= sourceWidth))].sort((a, b) => a - b)
+    return widths.map((width) => {
+      const candidate = new URL(url)
+      candidate.searchParams.set('w', String(width))
+      return `${candidate.toString()} ${width}w`
+    }).join(', ')
+  } catch {
+    return `${src} 1x`
+  }
+}
+
+function ResponsiveImage({
+  src,
+  alt,
+  className,
+  sizes = '(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw',
+  width = 900,
+  height = 1200,
+  loading = 'lazy',
+  ...imageProps
+}) {
+  const imageSrc = src || '/placeholder.png'
+  return (
+    <img
+      src={imageSrc}
+      srcSet={getResponsiveImageSrcSet(imageSrc)}
+      sizes={sizes}
+      width={width}
+      height={height}
+      loading={loading}
+      decoding="async"
+      alt={alt}
+      className={className}
+      {...imageProps}
+    />
+  )
+}
 
 const productReadinessLabels = {
   name: 'Nama produk',
@@ -350,9 +235,14 @@ function ZoomableImage({ src, alt, containerClassName }) {
       onMouseLeave={() => setIsHovered(false)}
       onMouseMove={handleMouseMove}
     >
-      <img
+      <ResponsiveImage
         src={src}
         alt={alt}
+        sizes="(max-width: 1024px) 100vw, 60vw"
+        width={1200}
+        height={1600}
+        loading="eager"
+        fetchPriority="high"
         style={{ transformOrigin: `${zoomPos.x}% ${zoomPos.y}%`, transform: isHovered ? 'scale(2.2)' : 'scale(1)' }}
         className="h-full w-full object-cover transition-transform duration-200 ease-out"
       />
@@ -898,7 +788,9 @@ function App() {
   const reduceMotion = useReducedMotion()
   const [currentView, setCurrentViewState] = useState(() => {
     if (window.location.pathname === '/admin') return 'admin'
-    const requestedView = new URLSearchParams(window.location.search).get('view')
+    const searchParams = new URLSearchParams(window.location.search)
+    if (searchParams.has('product')) return 'pdp'
+    const requestedView = searchParams.get('view')
     return ['orders', 'order-status'].includes(requestedView) ? requestedView : 'home'
   })
   const setCurrentView = (view) => {
@@ -906,13 +798,21 @@ function App() {
     setCurrentViewState(nextView)
   }
   const [collectionMode, setCollectionMode] = useState('new')
-  const [productCatalog, setProductCatalog] = useState(() => initialProductCatalog.map((product) => ({ ...product, audience: [2, 3, 4, 5, 6, 12].includes(product.id) ? 'men' : [8, 9, 10, 11].includes(product.id) ? 'unisex' : 'women', isActive: true })))
+  const [productCatalog, setProductCatalog] = useState([])
+  const [productCatalogLoaded, setProductCatalogLoaded] = useState(false)
   const [articles, setArticles] = useState(initialArticles)
-  const [selectedProductId, setSelectedProductId] = useState(1)
+  const [selectedProductId, setSelectedProductId] = useState(() => {
+    const requestedProductId = Number(new URLSearchParams(window.location.search).get('product'))
+    return Number.isSafeInteger(requestedProductId) && requestedProductId > 0 ? requestedProductId : 1
+  })
   const [selectedArticle, setSelectedArticle] = useState(null)
-  const [selectedSize, setSelectedSize] = useState('M')
+  const [selectedSize, setSelectedSize] = useState('')
   const [bag, setBag] = useState([])
+  const [bagReady, setBagReady] = useState(false)
+  const [bagNotice, setBagNotice] = useState('')
   const [cartOpen, setCartOpen] = useState(false)
+  const [quickAddProduct, setQuickAddProduct] = useState(null)
+  const [quickAddSize, setQuickAddSize] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [wishlist, setWishlist] = useState([])
@@ -986,12 +886,15 @@ function App() {
   const [editingProductId, setEditingProductId] = useState(null)
   const [productPackageErrors, setProductPackageErrors] = useState({})
   const [editingArticleId, setEditingArticleId] = useState(null)
-  const [productDraft, setProductDraft] = useState({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
+  const [productDraft, setProductDraft] = useState({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '', isFeatured: false })
   const [articleDraft, setArticleDraft] = useState({ category: '', title: '', image: '', alt: '', excerpt: '', body: '', status: 'draft' })
   const productFormRef = useRef(null)
   const articleFormRef = useRef(null)
   const adminOrdersRef = useRef(null)
   const checkoutFormRef = useRef(null)
+  const mobileMenuButtonRef = useRef(null)
+  const mobileMenuPanelRef = useRef(null)
+  const mobileMenuWasOpenRef = useRef(false)
   const checkoutIdempotencyRef = useRef({ key: '', fingerprint: '' })
   const lastRatesRequestKeyRef = useRef('')
   const lastRatesRequestAtRef = useRef(0)
@@ -1039,17 +942,11 @@ function App() {
   }, [checkoutForm])
 
   const refreshPaymentOrderStatus = useCallback(async () => {
-    const token = window.sessionStorage.getItem('aureve_order_status_token')
-    if (!token) {
-      setPaymentOrderStatusError('Order status access is unavailable in this browser session. Sign in to view your account orders.')
-      return
-    }
     setPaymentOrderStatusLoading(true)
     setPaymentOrderStatusError('')
     try {
       const { order } = await requestJSON('/api/order-status', {
         method: 'POST',
-        body: JSON.stringify({ token }),
       })
       setPaymentOrderStatus(order)
     } catch (requestError) {
@@ -1072,7 +969,14 @@ function App() {
         setCurrentViewState('admin')
         return
       }
-      const requestedView = new URLSearchParams(window.location.search).get('view')
+      const searchParams = new URLSearchParams(window.location.search)
+      const requestedProductId = Number(searchParams.get('product'))
+      if (Number.isSafeInteger(requestedProductId) && requestedProductId > 0) {
+        setSelectedProductId(requestedProductId)
+        setCurrentViewState('pdp')
+        return
+      }
+      const requestedView = searchParams.get('view')
       setCurrentViewState(['orders', 'order-status'].includes(requestedView) ? requestedView : 'home')
     }
     window.addEventListener('popstate', handlePopState)
@@ -1080,21 +984,35 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (mobileMenuOpen) {
+      mobileMenuWasOpenRef.current = true
+      mobileMenuPanelRef.current?.focus()
+    } else if (mobileMenuWasOpenRef.current) {
+      mobileMenuWasOpenRef.current = false
+      mobileMenuButtonRef.current?.focus()
+    }
+  }, [mobileMenuOpen])
+
+  useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
   }, [currentView, collectionMode, selectedProductId, selectedArticle])
   
   useEffect(() => {
     const canonicalPath = currentView === 'admin' ? '/admin' : '/'
-    if (window.location.pathname !== canonicalPath) window.history.pushState({}, '', canonicalPath)
+    const searchParams = new URLSearchParams(window.location.search)
+    if (currentView === 'pdp') searchParams.set('product', String(selectedProductId))
+    else searchParams.delete('product')
+    const replaceHistory = ['orders', 'order-status'].includes(currentView)
+      && searchParams.get('view') === currentView
     if (currentView === 'orders' || currentView === 'order-status') {
-      const searchParams = new URLSearchParams(window.location.search)
-      if (searchParams.get('view') === currentView) {
-        searchParams.delete('view')
-        const remainingQuery = searchParams.toString()
-        window.history.replaceState({}, '', `${canonicalPath}${remainingQuery ? `?${remainingQuery}` : ''}`)
-      }
+      if (replaceHistory) searchParams.delete('view')
     }
-  }, [currentView])
+    const remainingQuery = searchParams.toString()
+    const nextUrl = `${canonicalPath}${remainingQuery ? `?${remainingQuery}` : ''}`
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history[replaceHistory ? 'replaceState' : 'pushState']({}, '', nextUrl)
+    }
+  }, [currentView, selectedProductId])
 
   useEffect(() => {
     fetch('/api/auth/me')
@@ -1145,20 +1063,43 @@ function App() {
   }, [])
 
   useEffect(() => {
-    requestJSON('/api/products').then(({ products }) => setProductCatalog(products)).catch(() => {})
+    let cancelled = false
+    requestJSON('/api/products')
+      .then(({ products }) => {
+        if (cancelled) return
+        setProductCatalog(products)
+        const storedBag = readStoredBag()
+        const reconciledBag = reconcileStoredBag(storedBag.items, products)
+        setBag(reconciledBag.items)
+        if (!storedBag.available) setBagNotice('Bag tersimpan tidak dapat diakses di perangkat ini.')
+        else if (reconciledBag.removedCount) setBagNotice('Beberapa barang di bag sudah tidak tersedia dan telah dihapus.')
+        setBagReady(true)
+      })
+      .catch(() => {
+        if (!cancelled) setBagNotice('Bag belum dapat divalidasi. Muat ulang halaman untuk mencoba kembali.')
+      })
+      .finally(() => {
+        if (!cancelled) setProductCatalogLoaded(true)
+      })
     requestJSON('/api/journal').then(({ articles: publishedArticles }) => setArticles(publishedArticles)).catch(() => {})
     requestJSON('/api/settings/contact').then(({ contact }) => {
       setContactDetails(contact)
       setContactDraft(contact)
     }).catch(() => {})
+    return () => { cancelled = true }
   }, [])
+
+  useEffect(() => {
+    if (!bagReady) return
+    if (!writeStoredBag(bag)) setBagNotice('Bag tidak dapat disimpan di perangkat ini.')
+  }, [bag, bagReady])
 
   useEffect(() => {
     setBag((current) => current.flatMap((item) => {
       const product = productCatalog.find((candidate) => candidate.id === item.id)
       if (!product || !product.isActive || !product.sizes.includes(item.size)) return []
-      const available = product.stockBySize?.[item.size] ?? 0
-      if (available <= 0) return []
+      const available = getAvailabilityLimit(product.stockBySize?.[item.size])
+      if (available === 0) return []
       return [{ ...item, quantity: Math.min(item.quantity, available), price: product.price }]
     }))
   }, [productCatalog])
@@ -1326,7 +1267,65 @@ function App() {
       : collectionMode === 'accessories'
       ? productCatalog.filter((product) => product.category === 'Accessories')
       : productCatalog
-  const selectedProduct = activeCatalog.find((item) => item.id === selectedProductId) || activeCatalog[0]
+  const selectedProduct = productCatalog.find((item) => item.id === selectedProductId)
+    || (currentView === 'pdp' ? null : activeCatalog[0])
+
+  useEffect(() => {
+    const productPage = currentView === 'pdp' ? selectedProduct : null
+    const canonicalUrl = productPage
+      ? `${window.location.origin}/?product=${encodeURIComponent(productPage.id)}`
+      : `${window.location.origin}/`
+    const pageTitle = productPage ? `${productPage.name} | AUREVÉ` : DEFAULT_PAGE_TITLE
+    const rawDescription = productPage?.description?.trim() || DEFAULT_PAGE_DESCRIPTION
+    const pageDescription = rawDescription.length > 160
+      ? `${rawDescription.slice(0, 157).trimEnd()}...`
+      : rawDescription
+    const shareImage = productPage?.gallery?.[0] || DEFAULT_SHARE_IMAGE
+    const setMetaContent = (selector, content) => {
+      const element = document.querySelector(selector)
+      if (element) element.setAttribute('content', content)
+    }
+
+    document.title = pageTitle
+    setMetaContent('meta[name="description"]', pageDescription)
+    setMetaContent('meta[property="og:title"]', pageTitle)
+    setMetaContent('meta[property="og:description"]', pageDescription)
+    setMetaContent('meta[property="og:image"]', shareImage)
+    setMetaContent('meta[property="og:url"]', canonicalUrl)
+    setMetaContent('meta[property="og:type"]', productPage ? 'product' : 'website')
+    setMetaContent('meta[name="twitter:title"]', pageTitle)
+    setMetaContent('meta[name="twitter:description"]', pageDescription)
+    setMetaContent('meta[name="twitter:image"]', shareImage)
+    const canonical = document.querySelector('link[rel="canonical"]')
+    if (canonical) canonical.setAttribute('href', canonicalUrl)
+
+    const jsonLd = document.getElementById('aureve-jsonld')
+    if (!jsonLd) return
+    if (productPage) {
+      const hasStock = productPage.sizes.some((size) => ['available', 'low'].includes(productPage.stockBySize?.[size]))
+      jsonLd.textContent = JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        name: productPage.name,
+        description: productPage.description,
+        image: productPage.gallery,
+        offers: {
+          '@type': 'Offer',
+          priceCurrency: productPage.currencyCode || 'IDR',
+          price: String(productPage.price),
+          availability: `https://schema.org/${hasStock ? 'InStock' : 'OutOfStock'}`,
+          url: canonicalUrl,
+        },
+      })
+    } else {
+      jsonLd.textContent = JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'WebSite',
+        name: 'AUREVÉ',
+        url: `${window.location.origin}/`,
+      })
+    }
+  }, [currentView, selectedProduct])
 
   const activeFilterOptions = ['All', ...new Set(activeCatalog.map((product) => product.category))]
   const filteredProducts = activeCatalog
@@ -1361,8 +1360,8 @@ function App() {
       .slice(0, 3)
     : []
   const bestSellingProducts = [...productCatalog]
-    .filter((product) => product.unitsSold > 0)
-    .sort((first, second) => second.unitsSold - first.unitsSold || first.id - second.id)
+    .filter((product) => product.isFeatured)
+    .sort((first, second) => first.id - second.id)
     .slice(0, 4)
   const featuredHomeProducts = bestSellingProducts.length ? bestSellingProducts : productCatalog.slice(0, 4)
   const homeCollections = [
@@ -1384,10 +1383,12 @@ function App() {
     setMobileMenuOpen(false)
   }
 
+  const closeMobileMenu = () => setMobileMenuOpen(false)
+
   const openProduct = (product) => {
     setSelectedProductId(product.id)
     setSelectedImageIndex(0)
-    setSelectedSize(product.sizes.find((size) => (product.stockBySize?.[size] ?? 0) > 0) || '')
+    setSelectedSize('')
     setSizeGuideOpen(false)
     setError('')
     setCurrentView('pdp')
@@ -1406,24 +1407,26 @@ function App() {
     !cheapest || rate.price < cheapest.price ? rate : cheapest
   ), null)
   const categorySizeOptions = [...new Set(productCatalog
-    .filter((product) => product.category === selectedProduct.category)
+    .filter((product) => product.category === selectedProduct?.category)
     .flatMap((product) => product.sizes))]
     .sort((first, second) => {
       if (first === 'One Size') return 1
       if (second === 'One Size') return -1
       return sizeOptions.indexOf(first) - sizeOptions.indexOf(second)
     })
-  const selectedSizeStock = selectedProduct.stockBySize?.[selectedSize] ?? 0
+  const selectedSizeAvailability = selectedProduct?.stockBySize?.[selectedSize] ?? 'out'
   const canAddSelectedSize = Boolean(
-    selectedSize && selectedProduct.sizes.includes(selectedSize) && selectedSizeStock > 0,
+    selectedProduct && selectedSize && selectedProduct.sizes.includes(selectedSize) && selectedSizeAvailability !== 'out',
   )
-  const addToBagReason = !selectedProduct.sizes.some((size) => (selectedProduct.stockBySize?.[size] ?? 0) > 0)
-    ? 'Semua ukuran sedang habis.'
-    : !selectedSize
-      ? 'Pilih ukuran terlebih dahulu.'
-      : selectedSizeStock <= 0
-        ? 'Ukuran ini sedang habis.'
-        : ''
+  const addToBagReason = !selectedProduct
+    ? ''
+    : !selectedProduct.sizes.some((size) => selectedProduct.stockBySize?.[size] !== 'out')
+      ? 'Semua ukuran sedang habis.'
+      : !selectedSize
+        ? 'Pilih ukuran terlebih dahulu.'
+        : selectedSizeAvailability === 'out'
+          ? 'Ukuran ini sedang habis.'
+          : ''
   const summaryItems = showSuccess ? completedOrder?.items || [] : bag
   const summarySubtotal = showSuccess ? completedOrder?.subtotal || 0 : subtotal
   const summaryShipping = showSuccess ? completedOrder?.shipping || 0 : selectedShippingRate?.price ?? null
@@ -1645,11 +1648,8 @@ function App() {
     setCustomerTrackingLoadingId(orderId)
     setCustomerTrackingErrors((current) => ({ ...current, [orderId]: '' }))
     try {
-      const token = user ? '' : window.sessionStorage.getItem('aureve_order_status_token')
-      const headers = token ? { Authorization: `Bearer ${token}` } : {}
       const { tracking } = await requestJSON(
         `/api/orders/${encodeURIComponent(order.orderNumber)}/tracking`,
-        { headers },
       )
       setCustomerTrackingPanels((current) => ({
         ...current,
@@ -1706,7 +1706,7 @@ function App() {
   }
 
   const addProductToBag = (product, size) => {
-    const available = product.stockBySize?.[size] ?? 0
+    const available = getAvailabilityLimit(product.stockBySize?.[size])
     if (available <= 0) {
       setError('This size is currently out of stock.')
       return false
@@ -1723,7 +1723,7 @@ function App() {
   }
 
   const handleAddToBag = () => {
-    if (!selectedSize || !selectedProduct.sizes.includes(selectedSize)) {
+    if (!selectedProduct || !selectedSize || !selectedProduct.sizes.includes(selectedSize)) {
       setError('Please select an available size before adding to bag.')
       return
     }
@@ -1732,17 +1732,20 @@ function App() {
       setCartOpen(true)
       setError('')
     }
-    setSelectedSize(selectedProduct.sizes[0] || '')
   }
 
   const handleQuickAdd = (product) => {
-    const size = product.sizes.find((availableSize) => {
-      const cartQuantity = bag.find((item) => item.id === product.id && item.size === availableSize)?.quantity || 0
-      return (product.stockBySize?.[availableSize] || 0) > cartQuantity
-    })
-    if (!size) return
-    addProductToBag(product, size)
-    setCartOpen(true)
+    setQuickAddProduct(product)
+    setQuickAddSize('')
+  }
+
+  const addQuickAddProductToBag = () => {
+    if (!quickAddProduct || !quickAddSize) return
+    if (addProductToBag(quickAddProduct, quickAddSize)) {
+      setQuickAddProduct(null)
+      setQuickAddSize('')
+      setCartOpen(true)
+    }
   }
 
 
@@ -1848,7 +1851,6 @@ function App() {
         window.sessionStorage.setItem(ORDER_CONFIRMATION_KEY, JSON.stringify(confirmation))
         setOrderConfirmation(confirmation)
         rememberGuestOrderContact(synchronizedForm)
-        window.sessionStorage.setItem('aureve_order_status_token', orderStatusTokenRef.current)
         window.location.href = result.payment.redirect_url
         return
       }
@@ -1886,6 +1888,7 @@ function App() {
       lengthCm: String(product.lengthCm || ''),
       widthCm: String(product.widthCm || ''),
       heightCm: String(product.heightCm || ''),
+      isFeatured: product.isFeatured,
     })
     setCmsError('')
     setCmsNotice('')
@@ -1894,7 +1897,7 @@ function App() {
   const resetProductDraft = () => {
     setEditingProductId(null)
     setProductPackageErrors({})
-    setProductDraft({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '' })
+    setProductDraft({ name: '', price: '', category: 'Outerwear', color: '', material: '', audience: 'women', sizes: 'XS, S, M, L', gallery: '', description: '', weightGrams: '', lengthCm: '', widthCm: '', heightCm: '', isFeatured: false })
   }
 
   const saveProduct = async (event) => {
@@ -2447,7 +2450,7 @@ function App() {
         ? 'Pembayaran diterima'
         : formatCustomerPaymentStatus(paymentOrderStatus.paymentStatus)
       return (
-        <motion.div key="order-status" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+        <motion.div key="order-status" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
             <p className="nav-label text-[#8A8A86]">Status pembayaran</p>
             <h1 className="mt-3 font-display text-5xl">{statusLabel}</h1>
@@ -2525,7 +2528,7 @@ function App() {
       }
       const favoriteProducts = productCatalog.filter((product) => wishlist.includes(product.id))
       return (
-        <motion.div key="favorites" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+        <motion.div key="favorites" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-6">
               <div>
@@ -2576,7 +2579,7 @@ function App() {
       }
 
       return (
-        <motion.div key="orders" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+        <motion.div key="orders" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-8 flex flex-wrap items-end justify-between gap-4 border-b border-[#D8D8D4] pb-6">
               <div>
@@ -2834,24 +2837,24 @@ function App() {
 
     if (currentView === 'plp') {
       return (
-        <motion.div key="plp" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: 0.45, ease: 'easeOut' }}>
+        <motion.div key="plp" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1400px] px-4 pb-16 pt-28 md:px-8">
             {collectionMode === 'men' && (
               <div className="relative mb-8 h-[320px] overflow-hidden bg-[#E6E4DF] md:h-[460px]">
-                <img src="https://images.unsplash.com/photo-1617137968427-85924c800a22?auto=format&fit=crop&w=1800&q=85" alt="AUREVÉ menswear autumn campaign" className="h-full w-full object-cover object-center" />
-                <div className="absolute inset-0 bg-gradient-to-r from-black/55 via-black/10 to-transparent" />
+                <ResponsiveImage src="https://images.unsplash.com/photo-1617137968427-85924c800a22?auto=format&fit=crop&w=1800&q=85" alt="AUREVÉ menswear autumn campaign" width={1800} height={1000} sizes="100vw" className="h-full w-full object-cover object-[50%_25%] md:object-[50%_30%]" />
+                <div className="absolute inset-0 bg-gradient-to-r from-black/70 via-black/25 to-transparent" />
                 <div className="absolute inset-x-0 bottom-0 p-6 text-white md:p-10">
-                  <p className="nav-label mb-3 text-white/75">Autumn / Winter 26 · Menswear</p>
+                  <p className="nav-label mb-3 text-white">Autumn / Winter 26 · Menswear</p>
                   <h2 className="max-w-xl font-display text-5xl leading-none md:text-7xl">Form with purpose.</h2>
                 </div>
               </div>
             )}
             {collectionMode === 'accessories' && (
               <div className="relative mb-8 h-[320px] overflow-hidden bg-[#DAD7D1] md:h-[460px]">
-                <img src="https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=1800&q=85" alt="AUREVÉ acetate sunglasses" className="h-full w-full object-cover object-center" />
-                <div className="absolute inset-0 bg-gradient-to-r from-black/55 via-black/10 to-transparent" />
+                <ResponsiveImage src="https://images.unsplash.com/photo-1511499767150-a48a237f0083?auto=format&fit=crop&w=1800&q=85" alt="AUREVÉ acetate sunglasses" width={1800} height={1000} sizes="100vw" className="h-full w-full object-cover object-center" />
+                <div className="absolute inset-0 bg-gradient-to-r from-black/70 via-black/25 to-transparent" />
                 <div className="absolute inset-x-0 bottom-0 p-6 text-white md:p-10">
-                  <p className="nav-label mb-3 text-white/75">AUREVÉ · Objects of intention</p>
+                  <p className="nav-label mb-3 text-white">AUREVÉ · Objects of intention</p>
                   <h2 className="max-w-xl font-display text-5xl leading-none md:text-7xl">The finishing touch.</h2>
                 </div>
               </div>
@@ -2938,8 +2941,66 @@ function App() {
     }
 
     if (currentView === 'pdp') {
+      if (!selectedProduct) {
+        if (!productCatalogLoaded) {
+          return (
+            <motion.div key="pdp-loading" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+              <section
+                aria-label="Memuat detail produk"
+                aria-busy="true"
+                className="mx-auto max-w-[1440px] px-4 pb-20 pt-28 md:px-8"
+              >
+                <span className="sr-only">Memuat detail produk…</span>
+                <div className="mb-6 h-4 w-36 animate-pulse bg-[#E9E7E2]" />
+                <div className="grid gap-8 lg:grid-cols-[1.15fr_0.85fr]">
+                  <div className="grid gap-4 md:grid-cols-3">
+                    <div className="space-y-4 md:col-span-1">
+                      {[1, 2, 3].map((image) => (
+                        <div key={image} className="h-28 w-full animate-pulse bg-[#E9E7E2]" />
+                      ))}
+                    </div>
+                    <div className="h-[540px] animate-pulse bg-[#E9E7E2] md:col-span-2 md:h-[760px]" />
+                  </div>
+                  <div className="space-y-6 border border-[#D8D8D4] bg-white p-6 md:p-8">
+                    <div className="space-y-4">
+                      <div className="h-3 w-24 animate-pulse bg-[#E9E7E2]" />
+                      <div className="h-14 w-4/5 animate-pulse bg-[#E9E7E2]" />
+                      <div className="h-7 w-32 animate-pulse bg-[#E9E7E2]" />
+                      <div className="h-16 animate-pulse border-y border-[#D8D8D4] bg-[#F7F7F5]" />
+                      <div className="h-20 animate-pulse bg-[#F7F7F5]" />
+                    </div>
+                    <div className="space-y-4">
+                      <div className="h-4 w-28 animate-pulse bg-[#E9E7E2]" />
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                        {[1, 2, 3, 4, 5].map((size) => (
+                          <div key={size} className="h-14 animate-pulse border border-[#D8D8D4] bg-[#F7F7F5]" />
+                        ))}
+                      </div>
+                      <div className="h-14 animate-pulse bg-black" />
+                    </div>
+                    <div className="space-y-3 border-t border-[#D8D8D4] pt-4">
+                      {[1, 2, 3, 4, 5].map((section) => (
+                        <div key={section} className="h-11 animate-pulse border-t border-[#D8D8D4] bg-[#F7F7F5]" />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </motion.div>
+          )
+        }
+        return (
+          <motion.div key="pdp-empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+            <section className="mx-auto max-w-2xl px-4 pb-20 pt-36 text-center">
+              <p className="nav-label text-[#8A8A86]">Katalog AUREVÉ</p>
+              <h1 className="mt-3 font-display text-4xl">{productCatalogLoaded ? 'Produk tidak ditemukan' : 'Memuat produk…'}</h1>
+              <button type="button" className="mt-6 text-xs uppercase tracking-[0.18em] underline underline-offset-4" onClick={navigateHome}>Kembali ke beranda</button>
+            </section>
+          </motion.div>
+        )
+      }
       return (
-        <motion.div key="pdp" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: 0.45, ease: 'easeOut' }}>
+        <motion.div key="pdp" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1440px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-6 flex items-center gap-2 text-[10px] uppercase tracking-[0.26em] text-[#8A8A86]">
               <button type="button" className="inline-flex items-center gap-2 hover:text-black" onClick={() => setCurrentView('plp')}>
@@ -2959,7 +3020,7 @@ function App() {
                       }`}
                       onClick={() => setSelectedImageIndex(index)}
                     >
-                      <img src={image} alt={selectedProduct.name} className="h-full w-full object-cover" />
+                      <ResponsiveImage src={image} alt={selectedProduct.name} width={390} height={520} sizes="(max-width: 768px) 25vw, 12vw" className="h-full w-full object-cover" />
                     </button>
                   ))}
                 </div>
@@ -3001,15 +3062,16 @@ function App() {
                     </div>
                     <div className={`grid gap-2 ${selectedProduct.sizes.includes('One Size') ? 'grid-cols-1' : 'grid-cols-2 sm:grid-cols-5'}`}>
                       {selectedProduct.sizes.map((size) => {
-                        const stock = selectedProduct.stockBySize?.[size] ?? 0
-                        const isDisabled = stock <= 0
+                        const availability = selectedProduct.stockBySize?.[size] ?? 'out'
+                        const isDisabled = availability === 'out'
                         const active = selectedSize === size
                         return (
                           <button
                             key={size}
                             type="button"
                             disabled={isDisabled}
-                            aria-label={`${size}, ${stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}`}
+                            aria-pressed={active}
+                            aria-label={`${size}, ${availability === 'out' ? 'Habis' : availability === 'low' ? 'Tersisa sedikit' : 'Tersedia'}`}
                             className={`flex min-h-14 flex-col items-center justify-center gap-1 border px-2 py-2 text-[11px] uppercase tracking-[0.14em] transition-all ${
                               active
                                 ? 'border-black bg-black text-white'
@@ -3026,14 +3088,14 @@ function App() {
                             <span
                               className="text-[9px] normal-case tracking-normal"
                               style={{
-                                color: active ? '#FFFFFF' : stock === 0
+                                color: active ? '#FFFFFF' : availability === 'out'
                                   ? CUSTOMER_STATUS_COLORS.danger
-                                  : stock <= 2
+                                  : availability === 'low'
                                     ? CUSTOMER_STATUS_COLORS.warning
                                     : CUSTOMER_STATUS_COLORS.completed,
                               }}
                             >
-                              {stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}
+                              {availability === 'out' ? 'Habis' : availability === 'low' ? 'Tersisa sedikit' : 'Tersedia'}
                             </span>
                           </button>
                         )
@@ -3060,12 +3122,12 @@ function App() {
                             <tbody>
                               {categorySizeOptions.map((size) => {
                                 const productHasSize = selectedProduct.sizes.includes(size)
-                                const stock = selectedProduct.stockBySize?.[size] ?? 0
+                                const availability = selectedProduct.stockBySize?.[size] ?? 'out'
                                 return (
                                   <tr key={size} className="border-b border-[#D8D8D4] last:border-0">
                                     <th scope="row" className="py-2 font-medium">{size}</th>
                                     <td className="py-2 text-[#686864]">
-                                      {!productHasSize ? 'Tidak tersedia pada produk ini' : stock === 0 ? 'Habis' : stock <= 2 ? `Tersisa ${stock}` : 'Tersedia'}
+                                      {!productHasSize ? 'Tidak tersedia pada produk ini' : availability === 'out' ? 'Habis' : availability === 'low' ? 'Tersisa sedikit' : 'Tersedia'}
                                     </td>
                                   </tr>
                                 )
@@ -3119,7 +3181,7 @@ function App() {
 
     if (currentView === 'journal') {
       return (
-        <motion.div key="journal" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: 0.45, ease: 'easeOut' }}>
+        <motion.div key="journal" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1440px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-8 border-b border-[#D8D8D4] pb-6">
               <p className="nav-label text-[#8A8A86]">Notes on modern living</p>
@@ -3127,10 +3189,10 @@ function App() {
             </div>
 
             <button type="button" className="group relative block w-full overflow-hidden text-left" onClick={() => openCollection()}>
-              <img src="https://images.unsplash.com/photo-1509631179647-0177331693ae?auto=format&fit=crop&w=1800&q=85" alt="Autumn fashion editorial" className="h-[440px] w-full object-cover transition-transform duration-700 group-hover:scale-[1.02] md:h-[660px]" />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent" />
+              <ResponsiveImage src="https://images.unsplash.com/photo-1509631179647-0177331693ae?auto=format&fit=crop&w=1800&q=85" alt="Autumn fashion editorial" width={1800} height={900} sizes="100vw" className="h-[440px] w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] md:h-[660px]" />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent" />
               <div className="absolute inset-x-0 bottom-0 p-6 text-white md:p-12">
-                <p className="nav-label mb-3 text-white/75">Autumn / Winter 26 · The edit</p>
+                <p className="nav-label mb-3 text-white">Autumn / Winter 26 · The edit</p>
                 <h2 className="max-w-3xl font-display text-5xl leading-[0.95] md:text-7xl">A study in considered layers</h2>
                 <span className="mt-5 inline-flex items-center gap-3 text-[10px] uppercase tracking-[0.26em]">Explore the collection <ArrowRight className="h-4 w-4" /></span>
               </div>
@@ -3144,7 +3206,7 @@ function App() {
               <div className="grid gap-x-5 gap-y-10 sm:grid-cols-2">
                 {articles.map((story) => (
                   <button key={story.id} type="button" className="group text-left" onClick={() => { setSelectedArticle(story); setCurrentView('article'); }}>
-                    <img src={story.image} alt={story.alt} className="aspect-[4/5] w-full object-cover transition-transform duration-500 group-hover:scale-[1.01]" />
+                    <ResponsiveImage src={story.image} alt={story.alt} width={900} height={1125} sizes="(max-width: 640px) 50vw, 25vw" className="aspect-[4/5] w-full object-cover transition-transform duration-200 group-hover:scale-[1.01]" />
                     <p className="nav-label mt-4 text-[#8A8A86]">{story.category}</p>
                     <h3 className="mt-2 font-display text-3xl leading-tight">{story.title}</h3>
                     <p className="mt-2 text-sm leading-relaxed text-[#8A8A86]">{story.excerpt}</p>
@@ -3159,11 +3221,11 @@ function App() {
 
     if (currentView === 'article' && selectedArticle) {
       return (
-        <motion.article key={`article-${selectedArticle.id}`} initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: 0.45, ease: 'easeOut' }} className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
+        <motion.article key={`article-${selectedArticle.id}`} initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }} className="mx-auto max-w-[1100px] px-4 pb-20 pt-28 md:px-8">
           <button type="button" className="mb-8 inline-flex items-center gap-2 text-[10px] uppercase tracking-[0.24em] text-[#8A8A86] hover:text-black" onClick={() => setCurrentView('journal')}>
             <ChevronRight className="h-3 w-3 rotate-180" /> Back to Journal
           </button>
-          <img src={selectedArticle.image} alt={selectedArticle.alt} className="max-h-[680px] w-full object-cover" />
+          <ResponsiveImage src={selectedArticle.image} alt={selectedArticle.alt} width={900} height={1200} sizes="(max-width: 720px) 100vw, 720px" className="max-h-[680px] w-full object-cover" />
           <div className="mx-auto max-w-[720px] py-10">
             <p className="nav-label text-[#8A8A86]">{selectedArticle.category}</p>
             <h1 className="mt-3 font-display text-5xl leading-[0.95] md:text-7xl">{selectedArticle.title}</h1>
@@ -3197,7 +3259,7 @@ function App() {
       }
 
       return (
-        <motion.div key="admin" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.35, ease: 'easeOut' }}>
+        <motion.div key="admin" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1440px] px-4 pb-20 pt-28 md:px-8">
             <div className="mb-8 flex flex-wrap items-end justify-between gap-5 border-b border-[#D8D8D4] pb-6">
               <div>
@@ -3260,7 +3322,7 @@ function App() {
                           .filter((product) => !lowStockOnly || product.sizes.some((size) => (product.stockBySize?.[size] ?? 0) <= 2))
                           .map((product) => (
                           <div key={product.id} className="flex flex-wrap items-center gap-4 py-4">
-                            <img src={product.gallery[0]} alt={product.name} className="h-20 w-16 border border-[#D8D8D4] object-cover" />
+                            <ResponsiveImage src={product.gallery[0]} alt={product.name} width={160} height={200} sizes="64px" className="h-20 w-16 border border-[#D8D8D4] object-cover" />
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium">{product.name}</p>
                               <p className="mt-1 text-xs text-[#8A8A86]">{product.category} · {product.audience} · {formatPrice(product.price)}</p>
@@ -3366,6 +3428,15 @@ function App() {
                           {productPackageErrors.heightCm && <p className="mt-1 text-xs text-[#B3261E]">{productPackageErrors.heightCm}</p>}
                         </div>
                         <label className="block"><span className="mb-2 block text-[10px] uppercase tracking-[0.18em] text-[#8A8A86]">Audience</span><select value={productDraft.audience} onChange={(event) => setProductValue('audience', event.target.value)} className="w-full border-b border-[#D8D8D4] bg-transparent py-3 text-sm"><option value="women">Women</option><option value="men">Men</option><option value="unisex">Unisex</option></select></label>
+                        <label className="flex items-center gap-3 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={productDraft.isFeatured}
+                            onChange={(event) => setProductValue('isFeatured', event.target.checked)}
+                            className="h-4 w-4 accent-black"
+                          />
+                          <span>Tampilkan di Best sellers</span>
+                        </label>
                         <CmsField label="Sizes (comma separated)" value={productDraft.sizes} onChange={(value) => setProductValue('sizes', value)} required />
                       </div>
                       <CmsImagePicker
@@ -3393,7 +3464,7 @@ function App() {
                       <div className="divide-y divide-[#D8D8D4]">
                         {adminArticles.map((article) => (
                           <div key={article.id} className="flex items-center gap-4 py-4">
-                            <img src={article.image} alt={article.alt} className="h-20 w-16 object-cover" />
+                            <ResponsiveImage src={article.image} alt={article.alt} width={160} height={200} sizes="64px" className="h-20 w-16 object-cover" />
                             <div className="min-w-0 flex-1"><p className="text-sm font-medium">{article.title}</p><p className="mt-1 text-xs text-[#8A8A86]">{article.category} · {article.status}</p></div>
                             <div className="flex gap-2">
                               <button type="button" className="border border-[#D8D8D4] bg-white px-3 py-2 text-[10px] uppercase tracking-[0.15em]" onClick={() => { editArticle(article); articleFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>Edit</button>
@@ -3659,7 +3730,7 @@ function App() {
 
     if (currentView === 'checkout') {
       return (
-        <motion.div key="checkout" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: 0.45, ease: 'easeOut' }}>
+        <motion.div key="checkout" initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -24 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
           <section className="mx-auto max-w-[1440px] px-4 pb-20 pt-28 md:px-8">
             <div className="grid gap-8 lg:grid-cols-[1.25fr_0.75fr]">
               <div className="space-y-8">
@@ -3868,7 +3939,7 @@ function App() {
                     {summaryItems.map((item) => (
                       <div key={`${item.id}-${item.size}`} className="flex gap-4 border-b border-[#D8D8D4] pb-4">
                         <div className="h-20 w-16 overflow-hidden border border-[#D8D8D4] bg-white">
-                          <img src={productCatalog.find((product) => product.id === item.id)?.gallery[0]} alt={item.name} className="h-full w-full object-cover" />
+                          <ResponsiveImage src={productCatalog.find((product) => product.id === item.id)?.gallery[0]} alt={item.name} width={160} height={200} sizes="64px" className="h-full w-full object-cover" />
                         </div>
                         <div className="flex w-full flex-col justify-between">
                           <div className="flex items-start justify-between gap-2">
@@ -3898,13 +3969,13 @@ function App() {
     }
 
     return (
-      <motion.div key="home" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: 0.45, ease: 'easeOut' }}>
+      <motion.div key="home" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }}>
         <section className="relative h-[92vh] min-h-[680px] overflow-hidden">
-          <img src="https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=1600&q=80" alt="AUREVÉ editorial hero" className="h-full w-full object-cover" />
-          <div className="absolute inset-0 bg-gradient-to-r from-black/50 via-black/10 to-black/30" />
+          <ResponsiveImage src="https://images.unsplash.com/photo-1529139574466-a303027c1d8b?auto=format&fit=crop&w=1600&q=80" alt="AUREVÉ editorial hero" width={1600} height={2000} sizes="100vw" loading="eager" fetchPriority="high" className="h-full w-full object-cover object-[50%_25%] md:object-[50%_30%]" />
+          <div className="absolute inset-0 bg-gradient-to-r from-black/70 via-black/30 to-black/40" />
           <div className="absolute inset-x-0 bottom-0 p-6 text-white md:p-12">
-            <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7, delay: 0.15 }} className="max-w-xl">
-              <p className="nav-label mb-4 text-white/70">Autumn / Winter 26</p>
+            <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduceMotion ? 0 : 0.24, delay: reduceMotion ? 0 : 0.15 }} className="max-w-xl">
+              <p className="nav-label mb-4 text-white">Autumn / Winter 26</p>
               <h1 className="font-display text-6xl leading-[0.9] md:text-[7rem]">Quiet luxury in motion.</h1>
               <div className="mt-6 flex flex-wrap items-center gap-3">
                 <button type="button" className="inline-flex items-center gap-3 border border-white bg-white px-6 py-4 text-[11px] uppercase tracking-[0.26em] text-black transition-colors hover:bg-[#F7F7F5] focus-ring" onClick={() => openCollection('women')}>
@@ -3929,7 +4000,13 @@ function App() {
             </button>
           </div>
           {wishlistError && <p role="alert" className="mb-4 text-sm text-[#B3261E]">{wishlistError}</p>}
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <div
+            className="featured-products-grid grid gap-4"
+            style={{
+              '--mobile-columns': Math.min(featuredHomeProducts.length, 2),
+              '--desktop-columns': Math.min(featuredHomeProducts.length, 4),
+            }}
+          >
             {featuredHomeProducts.map((product) => (
               <ProductCard
                 key={product.id}
@@ -3951,12 +4028,12 @@ function App() {
           <div className="grid gap-4 sm:grid-cols-3">
             {homeCollections.map((collection) => (
               <button key={collection.mode} type="button" className="group relative aspect-[4/5] overflow-hidden bg-[#E9E7E2] text-left text-white" onClick={() => openCollection(collection.mode)}>
-                <img src={collection.product.gallery[0]} alt={`${collection.label} collection`} className="h-full w-full object-cover transition-transform duration-700 group-hover:scale-105" />
-                <span className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/5 to-transparent" />
+                <ResponsiveImage src={collection.product.gallery[0]} alt={`${collection.label} collection`} width={780} height={975} sizes="(max-width: 640px) 50vw, 33vw" className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105" />
+                <span className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-black/10" />
                 <span className="absolute inset-x-0 bottom-0 p-5 md:p-7">
-                  <span className="nav-label text-white/80">Collection</span>
+                  <span className="nav-label text-white">Collection</span>
                   <span className="mt-2 block font-display text-4xl md:text-5xl">{collection.label}</span>
-                  <span className="mt-2 block text-sm text-white/85">{collection.detail}</span>
+                  <span className="mt-2 block text-sm text-white">{collection.detail}</span>
                   <span className="mt-4 inline-flex items-center gap-2 text-[10px] uppercase tracking-[0.2em]">Discover <ArrowRight className="h-3 w-3" /></span>
                 </span>
               </button>
@@ -3965,9 +4042,9 @@ function App() {
         </section>
 
         <section className="relative overflow-hidden border-t border-[#D8D8D4]">
-          <img src="https://images.unsplash.com/photo-1504593811423-6dd665756598?auto=format&fit=crop&w=1800&q=80" alt="AUREVÉ editorial campaign" className="h-[480px] w-full object-cover md:h-[780px]" />
-          <div className="absolute inset-x-0 bottom-0 flex flex-col gap-5 bg-gradient-to-t from-black/40 to-transparent p-6 text-white md:p-12">
-            <p className="nav-label text-white/70">Editorial</p>
+          <ResponsiveImage src="https://images.unsplash.com/photo-1504593811423-6dd665756598?auto=format&fit=crop&w=1800&q=80" alt="AUREVÉ editorial campaign" width={1800} height={1200} sizes="100vw" className="h-[480px] w-full object-cover md:h-[780px]" />
+          <div className="absolute inset-x-0 bottom-0 flex flex-col gap-5 bg-gradient-to-t from-black/70 to-transparent p-6 text-white md:p-12">
+            <p className="nav-label text-white">Editorial</p>
             <h2 className="font-display text-5xl md:text-7xl">Material memory.</h2>
             <button type="button" className="inline-flex w-fit items-center gap-3 border border-white bg-white px-6 py-4 text-[11px] uppercase tracking-[0.26em] text-black focus-ring" onClick={() => openCollection()}>
               Discover the story <ArrowRight className="h-4 w-4" />
@@ -4002,10 +4079,23 @@ function App() {
     ].filter(Boolean).join(' ').toLowerCase().includes(adminOrderQuery.toLowerCase())
   ))
   return (
+    <MotionConfig
+      transition={{ duration: reduceMotion ? 0 : 0.24 }}
+      reducedMotion={reduceMotion ? 'always' : 'never'}
+    >
     <div className="min-h-screen bg-[#F7F7F5] text-black">
-      <header className={`fixed inset-x-0 top-0 z-50 border-b border-transparent transition-all duration-300 ${isHeaderSolid ? 'border-[#D8D8D4] bg-white/95 text-black shadow-[0_10px_30px_rgba(0,0,0,0.04)] backdrop-blur-sm' : 'bg-transparent text-white'}`}>
+      <a className="skip-link" href="#main-content">Lewati ke konten utama</a>
+      <header className={`fixed inset-x-0 top-0 z-50 border-b border-transparent transition-all duration-200 ${isHeaderSolid ? 'border-[#D8D8D4] bg-white/95 text-black shadow-[0_10px_30px_rgba(0,0,0,0.04)] backdrop-blur-sm' : 'bg-transparent text-white'}`}>
         <div className="mx-auto flex h-20 max-w-[1440px] items-center gap-4 px-4 md:px-8">
-          <button type="button" className="flex h-10 w-10 items-center justify-center border border-transparent md:hidden" onClick={() => setMobileMenuOpen(true)} aria-label="Open mobile navigation">
+          <button
+            ref={mobileMenuButtonRef}
+            type="button"
+            className="flex h-11 w-11 items-center justify-center border border-transparent md:hidden"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Buka navigasi"
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-navigation"
+          >
             <Menu className="h-5 w-5" />
           </button>
 
@@ -4022,7 +4112,7 @@ function App() {
               <button
                 key={item}
                 type="button"
-                className={`text-[12px] font-semibold uppercase tracking-[0.2em] transition-colors ${isHeaderSolid ? 'text-black hover:text-[#686864]' : 'text-white hover:text-white/80'}`}
+                className={`text-[12px] font-semibold uppercase tracking-[0.2em] transition-colors ${isHeaderSolid ? 'text-black hover:text-[#686864]' : 'text-white hover:text-white'}`}
                 onClick={() => { if (item === 'Journal') setCurrentView('journal'); else if (item === 'New In' || item === 'Women' || item === 'Men' || item === 'Accessories') openCollection(item === 'Men' ? 'men' : item === 'Women' ? 'women' : item === 'Accessories' ? 'accessories' : 'new'); else setCurrentView('home'); }}
               >
                 {item}
@@ -4031,13 +4121,13 @@ function App() {
           </nav>
 
           <div className="ml-1 flex items-center gap-3">
-            <button type="button" className={`flex h-10 w-10 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label="Search" onClick={() => { setSearchQuery(''); setSearchOpen(true); }}>
+            <button type="button" className={`flex h-11 w-11 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label="Search" onClick={() => { setSearchQuery(''); setSearchOpen(true); }}>
               <Search className="h-4 w-4" />
             </button>
             <button type="button" className={`hidden h-10 w-10 items-center justify-center border md:flex ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label={user ? `Account for ${user.name}` : 'Account'} onClick={() => { setAuthError(''); setAuthOpen(true); }}>
               <User className="h-4 w-4" />
             </button>
-            <button type="button" className={`relative flex h-10 w-10 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label={`Buka bag, ${bagItemCount} item`} onClick={() => setCartOpen(true)}>
+            <button type="button" className={`relative flex h-11 w-11 items-center justify-center border ${isHeaderSolid ? 'border-[#D8D8D4] bg-transparent text-black' : 'border-white/40 bg-transparent text-white'} focus-ring`} aria-label={`Buka bag, ${bagItemCount} item`} onClick={() => setCartOpen(true)}>
               <ShoppingBag className="h-4 w-4" />
               <span aria-hidden="true" className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center bg-black px-1 text-[9px] text-white">{bagItemCount}</span>
             </button>
@@ -4045,7 +4135,7 @@ function App() {
         </div>
       </header>
 
-      <main>{renderView()}</main>
+      <main id="main-content" tabIndex="-1">{renderView()}</main>
 
       <footer className="border-t border-[#D8D8D4] bg-white">
         <div className="mx-auto grid max-w-[1440px] gap-10 px-4 py-12 md:grid-cols-[1fr_0.7fr_1fr] md:px-8 md:py-16">
@@ -4130,7 +4220,7 @@ function App() {
                           className="flex w-full items-center gap-4 py-3 text-left hover:bg-white"
                           onClick={() => { openProduct(product); setSearchOpen(false); }}
                         >
-                          <img src={product.gallery[0]} alt="" className="h-16 w-12 shrink-0 object-cover" />
+                          <ResponsiveImage src={product.gallery[0]} alt="" width={120} height={160} sizes="48px" className="h-16 w-12 shrink-0 object-cover" />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-sm font-medium">{product.name}</span>
                             <span className="mt-1 block text-xs text-[#686864]">{product.category} · {product.color}</span>
@@ -4153,7 +4243,7 @@ function App() {
                           className="flex w-full items-center gap-4 py-3 text-left hover:bg-white"
                           onClick={() => { setSelectedArticle(article); setCurrentView('article'); setSearchOpen(false); }}
                         >
-                          <img src={article.image} alt="" className="h-16 w-12 shrink-0 object-cover" />
+                          <ResponsiveImage src={article.image} alt="" width={120} height={160} sizes="48px" className="h-16 w-12 shrink-0 object-cover" />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-sm font-medium">{article.title}</span>
                             <span className="mt-1 block text-xs text-[#686864]">{article.category}</span>
@@ -4176,22 +4266,34 @@ function App() {
 
       <AnimatePresence>
         {mobileMenuOpen && (
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[100] bg-[#F7F7F5] md:hidden">
+          <motion.div
+            id="mobile-navigation"
+            ref={mobileMenuPanelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigasi seluler"
+            tabIndex="-1"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, pointerEvents: 'none' }}
+            className="fixed inset-0 z-[100] bg-[#F7F7F5] md:hidden"
+            onKeyDown={(event) => { if (event.key === 'Escape') closeMobileMenu() }}
+          >
             <div className="flex items-center justify-between border-b border-[#D8D8D4] px-4 py-5">
               <button type="button" className="font-display text-3xl" onClick={navigateHome} aria-label="AUREVÉ home">AUREVÉ</button>
-              <button type="button" className="flex h-10 w-10 items-center justify-center border border-[#D8D8D4]" onClick={() => setMobileMenuOpen(false)}>
+              <button type="button" className="flex h-11 w-11 items-center justify-center border border-[#D8D8D4]" aria-label="Tutup navigasi" onClick={closeMobileMenu}>
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="flex h-[calc(100%-80px)] flex-col justify-between p-6">
               <div className="space-y-5">
                 {navItems.map((item) => (
-                  <button key={item} type="button" className="block w-full border-b border-[#D8D8D4] py-4 text-left text-2xl font-display" onClick={() => { if (item === 'Journal') setCurrentView('journal'); else if (item === 'New In' || item === 'Women' || item === 'Men' || item === 'Accessories') openCollection(item === 'Men' ? 'men' : item === 'Women' ? 'women' : item === 'Accessories' ? 'accessories' : 'new'); else setCurrentView('home'); setMobileMenuOpen(false); }}>
+                  <button key={item} type="button" className="block min-h-11 w-full border-b border-[#D8D8D4] py-3 text-left text-2xl font-display" onClick={() => { if (item === 'Journal') setCurrentView('journal'); else if (item === 'New In' || item === 'Women' || item === 'Men' || item === 'Accessories') openCollection(item === 'Men' ? 'men' : item === 'Women' ? 'women' : item === 'Accessories' ? 'accessories' : 'new'); else setCurrentView('home'); closeMobileMenu(); }}>
                     {item}
                   </button>
                 ))}
               </div>
-              <button type="button" className="border border-black bg-black px-5 py-4 text-[10px] uppercase tracking-[0.26em] text-white" onClick={() => { setAuthOpen(true); setMobileMenuOpen(false); }}>
+              <button type="button" className="min-h-11 border border-black bg-black px-5 py-4 text-[10px] uppercase tracking-[0.26em] text-white" onClick={() => { setAuthOpen(true); closeMobileMenu(); }}>
                 Login / Register
               </button>
             </div>
@@ -4202,7 +4304,7 @@ function App() {
       <AnimatePresence>
         {authOpen && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-[110] flex items-end justify-center bg-black/40 backdrop-blur-[2px] md:items-center md:p-4">
-            <motion.div initial={{ y: 30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 30, opacity: 0 }} transition={{ duration: 0.28, ease: 'easeOut' }} className="relative mx-auto max-h-[90vh] w-full max-w-[560px] overflow-y-auto border border-[#D8D8D4] bg-[#F7F7F5] p-6">
+            <motion.div initial={{ y: 30, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 30, opacity: 0 }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }} className="relative mx-auto max-h-[90vh] w-full max-w-[560px] overflow-y-auto border border-[#D8D8D4] bg-[#F7F7F5] p-6">
               <div className="mb-6 flex items-center justify-between">
                 <div>
                   <p className="nav-label text-[#8A8A86]">Account</p>
@@ -4275,7 +4377,7 @@ function App() {
 
       <AnimatePresence>
         {filtersOpen && (
-          <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ duration: 0.32, ease: 'easeOut' }} className="fixed right-0 top-0 z-[120] flex h-screen w-full max-w-md flex-col overflow-y-auto border-l border-[#D8D8D4] bg-[#F7F7F5] p-6">
+          <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }} className="fixed right-0 top-0 z-[120] flex h-screen w-full max-w-md flex-col overflow-y-auto border-l border-[#D8D8D4] bg-[#F7F7F5] p-6">
             <div className="mb-6 flex items-center justify-between border-b border-[#D8D8D4] pb-4">
               <div>
                 <p className="nav-label text-[#8A8A86]">Refine</p>
@@ -4329,8 +4431,88 @@ function App() {
       </AnimatePresence>
 
       <AnimatePresence>
+        {quickAddProduct && (
+          <motion.div
+            className="fixed inset-0 z-[125] flex items-end justify-center bg-black/45 p-4 md:items-center"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) {
+                setQuickAddProduct(null)
+                setQuickAddSize('')
+              }
+            }}
+          >
+            <motion.section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="quick-add-title"
+              className="w-full max-w-md border border-[#D8D8D4] bg-[#F7F7F5] p-5"
+              initial={{ y: 20, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 20, opacity: 0 }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  setQuickAddProduct(null)
+                  setQuickAddSize('')
+                }
+              }}
+            >
+              <div className="mb-4 flex items-start justify-between gap-4">
+                <div>
+                  <p className="nav-label text-[#686864]">Pilih ukuran</p>
+                  <h2 id="quick-add-title" className="mt-1 font-display text-3xl">{quickAddProduct.name}</h2>
+                </div>
+                <button
+                  type="button"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center border border-[#D8D8D4] bg-white"
+                  aria-label="Tutup pilih ukuran"
+                  onClick={() => { setQuickAddProduct(null); setQuickAddSize('') }}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {quickAddProduct.sizes.map((size) => {
+                  const availability = quickAddProduct.stockBySize?.[size] ?? 'out'
+                  const isOut = availability === 'out'
+                  return (
+                    <button
+                      key={size}
+                      type="button"
+                      disabled={isOut}
+                      aria-pressed={quickAddSize === size}
+                      aria-label={`${size}, ${isOut ? 'Habis' : availability === 'low' ? 'Tersisa sedikit' : 'Tersedia'}`}
+                      className={`flex min-h-14 flex-col items-center justify-center gap-1 border px-2 py-2 text-xs uppercase tracking-[0.14em] disabled:cursor-not-allowed ${
+                        quickAddSize === size ? 'border-black bg-black text-white' : 'border-[#D8D8D4] bg-white text-black disabled:text-[#686864]'
+                      }`}
+                      onClick={() => setQuickAddSize(size)}
+                    >
+                      <span>{size}</span>
+                      <span className="text-xs normal-case tracking-normal">
+                        {isOut ? 'Habis' : availability === 'low' ? 'Tersisa sedikit' : 'Tersedia'}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+              <button
+                type="button"
+                className="mt-4 min-h-11 w-full border border-black bg-black px-5 py-3 text-xs uppercase tracking-[0.2em] text-white disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!quickAddSize}
+                onClick={addQuickAddProductToBag}
+              >
+                Tambahkan ke bag
+              </button>
+            </motion.section>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
         {cartOpen && (
-          <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ duration: 0.32, ease: 'easeOut' }} className="fixed right-0 top-0 z-[130] flex h-[100dvh] w-[min(88vw,24rem)] flex-col overflow-hidden border-l border-[#D8D8D4] bg-[#F7F7F5] p-5 sm:p-6 md:w-full">
+          <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }} transition={{ duration: reduceMotion ? 0 : 0.24, ease: 'easeOut' }} className="fixed right-0 top-0 z-[130] flex h-[100dvh] w-[min(88vw,24rem)] flex-col overflow-hidden border-l border-[#D8D8D4] bg-[#F7F7F5] p-5 sm:p-6 md:w-full">
             <div className="mb-6 flex items-center justify-between border-b border-[#D8D8D4] pb-4">
               <div>
                 <p className="nav-label text-[#8A8A86]">Bag Anda</p>
@@ -4340,6 +4522,7 @@ function App() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {bagNotice && <p role="status" className="mb-4 border border-[#D8D8D4] bg-white px-3 py-2 text-sm text-[#4B4B47]">{bagNotice}</p>}
 
             {bag.length === 0 ? (
               <div className="flex h-[calc(100%-90px)] flex-col items-center justify-center gap-6 text-center">
@@ -4360,7 +4543,7 @@ function App() {
                   {bag.map((item) => (
                     <div key={`${item.id}-${item.size}`} className="flex gap-4 border-b border-[#D8D8D4] pb-4">
                       <div className="h-28 w-24 overflow-hidden border border-[#D8D8D4] bg-white">
-                        <img src={productCatalog.find((product) => product.id === item.id)?.gallery[0] || '/placeholder.png'} alt={item.name} className="h-full w-full object-cover" />
+                        <ResponsiveImage src={productCatalog.find((product) => product.id === item.id)?.gallery[0] || '/placeholder.png'} alt={item.name} width={240} height={300} sizes="(max-width: 640px) 96px, 120px" className="h-full w-full object-cover" />
                       </div>
                       <div className="flex w-full flex-col justify-between gap-2">
                         <div className="flex items-start justify-between gap-3">
@@ -4382,11 +4565,11 @@ function App() {
                             <button
                               type="button"
                               className="flex h-8 w-8 items-center justify-center disabled:cursor-not-allowed disabled:opacity-30"
-                              disabled={(productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size] ?? 0) <= item.quantity}
+                              disabled={getAvailabilityLimit(productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size]) <= item.quantity}
                               aria-label={`Tambah jumlah ${item.name}`}
                               onClick={() => setBag((current) => current.map((bagItem) => {
                                 if (bagItem.id !== item.id || bagItem.size !== item.size) return bagItem
-                                const available = productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size] ?? 0
+                                const available = getAvailabilityLimit(productCatalog.find((product) => product.id === item.id)?.stockBySize?.[item.size])
                                 return bagItem.quantity < available ? { ...bagItem, quantity: bagItem.quantity + 1 } : bagItem
                               }))}
                             >
@@ -4416,6 +4599,7 @@ function App() {
         )}
       </AnimatePresence>
     </div>
+    </MotionConfig>
   )
 }
 
@@ -4427,11 +4611,11 @@ function ProductCard({ product, onClick, onQuickAdd, isSaved = false, onToggleSa
       <div className="relative overflow-hidden bg-[#F7F7F5]">
         {!imageLoaded && <div className="absolute inset-0 animate-pulse bg-[#F7F7F5]" />}
         <button type="button" onClick={onClick} className="block w-full overflow-hidden text-left">
-          <img src={product.gallery[0]} alt={product.name} className={`h-[360px] w-full object-cover transition duration-700 ease-out group-hover:scale-110 group-hover:brightness-[0.98] ${imageLoaded ? 'opacity-100' : 'opacity-0'}`} onLoad={() => setImageLoaded(true)} />
+          <ResponsiveImage src={product.gallery[0]} alt={product.name} width={900} height={1200} sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw" className={`h-[360px] w-full object-cover transition duration-200 ease-out group-hover:scale-110 group-hover:brightness-[0.98] ${imageLoaded ? 'opacity-100' : 'opacity-0'}`} onLoad={() => setImageLoaded(true)} />
         </button>
-        <div className="absolute inset-x-0 bottom-0 flex translate-y-full items-center justify-center bg-black/40 p-3 text-white opacity-0 transition duration-300 group-hover:translate-y-0 group-hover:opacity-100 md:group-hover:flex">
-          <button type="button" className="flex items-center gap-2 text-[10px] uppercase tracking-[0.24em]" onClick={(event) => { event.preventDefault(); event.stopPropagation(); onQuickAdd(); }}>
-            Quick add <ArrowRight className="h-3 w-3" />
+        <div className="absolute inset-x-0 bottom-0 flex translate-y-0 items-center justify-center bg-black/70 p-0 text-white opacity-100 md:translate-y-2 md:opacity-0 md:transition md:duration-200 md:group-hover:translate-y-0 md:group-hover:opacity-100 md:group-focus-within:translate-y-0 md:group-focus-within:opacity-100">
+          <button type="button" className="flex min-h-11 w-full items-center justify-center gap-2 px-4 text-xs uppercase tracking-[0.2em]" onClick={(event) => { event.preventDefault(); event.stopPropagation(); onQuickAdd(); }}>
+            Quick add <ArrowRight aria-hidden="true" className="pointer-events-none h-3 w-3" />
           </button>
         </div>
       </div>
@@ -4445,7 +4629,7 @@ function ProductCard({ product, onClick, onQuickAdd, isSaved = false, onToggleSa
             </button>
           </div>
           {SHOW_WISHLIST && (
-            <button type="button" className="flex h-9 w-9 shrink-0 items-center justify-center border border-[#D8D8D4] bg-white" aria-label={`${isSaved ? 'Remove' : 'Save'} ${product.name}`} aria-pressed={isSaved} onClick={onToggleSaved}>
+            <button type="button" className="flex h-11 w-11 shrink-0 items-center justify-center border border-[#D8D8D4] bg-white" aria-label={`${isSaved ? 'Remove' : 'Save'} ${product.name}`} aria-pressed={isSaved} onClick={onToggleSaved}>
               <Heart className={`h-4 w-4 shrink-0 ${isSaved ? 'fill-black' : ''}`} />
             </button>
           )}
@@ -4462,7 +4646,13 @@ function ProductCard({ product, onClick, onQuickAdd, isSaved = false, onToggleSa
 function AccordionItem({ title, content, isOpen, onToggle }) {
   return (
     <div className="border-t border-[#D8D8D4] pt-3">
-      <button type="button" className="flex w-full items-center justify-between py-1 text-left" onClick={onToggle}>
+      <button
+        type="button"
+        className="flex min-h-11 w-full items-center justify-between py-2 text-left"
+        aria-expanded={isOpen}
+        aria-controls={`accordion-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+        onClick={onToggle}
+      >
         <span className="text-sm uppercase tracking-[0.18em] text-black">{title}</span>
         <span className="flex h-7 w-7 items-center justify-center border border-[#D8D8D4] bg-white">
           {isOpen ? <Minus className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
@@ -4470,7 +4660,7 @@ function AccordionItem({ title, content, isOpen, onToggle }) {
       </button>
       <AnimatePresence initial={false}>
         {isOpen && (
-          <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease: 'easeOut' }} className="overflow-hidden">
+          <motion.div id={`accordion-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`} initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease: 'easeOut' }} className="overflow-hidden">
             <p className="pb-2 pt-3 text-sm leading-relaxed text-[#8A8A86]">{content}</p>
           </motion.div>
         )}
@@ -4545,7 +4735,7 @@ function CmsImagePicker({ label, images, onFilesSelected, onRemove, busy, multip
         <div className="grid grid-cols-3 gap-3 sm:grid-cols-5">
           {images.map((image, index) => (
             <div key={`${image}-${index}`} className="relative aspect-square overflow-hidden border border-[#D8D8D4] bg-[#F7F7F5]">
-              <img src={image} alt={`${label} preview ${index + 1}`} className="h-full w-full object-cover" />
+              <ResponsiveImage src={image} alt={`${label} preview ${index + 1}`} width={320} height={320} sizes="(max-width: 640px) 50vw, 160px" className="h-full w-full object-cover" />
               <button type="button" className="absolute right-1 top-1 flex h-8 w-8 items-center justify-center bg-black text-white" aria-label={`Remove image ${index + 1}`} onClick={() => onRemove(index)}>
                 <X className="h-4 w-4" />
               </button>

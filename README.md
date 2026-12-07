@@ -12,7 +12,7 @@ Install Chromium with `npx playwright install --with-deps chromium`. Run Mailpit
 
 ## Docker
 
-Copy `.env.example` to `.env` and replace every example value before starting production containers. Run `docker compose up --build -d`; the frontend listens on port 8081 by default (`FRONTEND_PORT` changes the host port). Nginx proxies `/api` to the backend, and named Docker volumes persist SQLite data and backups across container recreation. The included Nginx configuration is HTTP-only; put a trusted HTTPS reverse proxy/load balancer in front of it and point `APP_BASE_URL` at that HTTPS origin. Direct HTTP use is for local development only. Keep `.env` private; it is excluded from Git and the Docker build context.
+Copy `.env.example` to `.env` and replace every example value before starting production containers. Run `docker compose up --build -d`; the frontend listens on port 8081 by default (`FRONTEND_PORT` changes the host port). Nginx proxies `/api` to the backend, redirects requests whose `X-Forwarded-Proto` is not HTTPS, and serves the storefront plus `/admin`. Put a trusted HTTPS reverse proxy/load balancer in front of it and point `APP_BASE_URL` at that HTTPS origin. Set `PUBLIC_SITE_URL` only when the canonical public domain differs from `APP_BASE_URL`. Named Docker volumes persist SQLite data and backups across container recreation. Keep `.env` private; it is excluded from Git and the Docker build context.
 
 ## Accounts and orders
 
@@ -32,7 +32,7 @@ The Contact tab controls the footer email, WhatsApp number, Instagram profile, a
 
 Development admin privileges are not provisioned in production. Set `SEED_DEV_ADMIN=true` explicitly for the local demo admin; production always disables that flag and uses the configured `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Public customer registration always creates a customer role; the CMS API rejects non-admin accounts.
 
-The Vite build includes basic `robots.txt` and `sitemap.xml` files plus dynamic page titles. Replace the placeholder host in `public/sitemap.xml` with the real public HTTPS domain before launch.
+The backend serves `/robots.txt` and `/sitemap.xml` dynamically using `PUBLIC_SITE_URL`, `APP_BASE_URL`, or the request origin, in that order. The sitemap contains the home page and complete active products, whose detail URLs use `/?product=<id>`. The public product API reports only `available`, `low`, or `out` per size; exact stock, sales, weight, and package dimensions remain available only to admins.
 
 ## Before production
 

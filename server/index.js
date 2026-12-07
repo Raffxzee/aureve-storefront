@@ -48,6 +48,7 @@ const smtpUser = process.env.SMTP_USER?.trim()
 const smtpPassword = process.env.SMTP_PASSWORD
 const mailFrom = process.env.MAIL_FROM?.trim()
 const appBaseUrl = process.env.APP_BASE_URL?.trim().replace(/\/+$/, '')
+const publicSiteUrl = process.env.PUBLIC_SITE_URL?.trim().replace(/\/+$/, '')
 const midtransServerKey = process.env.MIDTRANS_SERVER_KEY?.trim() || ''
 const midtransSignatureSecretKey = process.env.MIDTRANS_SIGNATURE_SECRET_KEY?.trim() || ''
 const midtransIsProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true'
@@ -210,6 +211,7 @@ database.exec(`
     height_cm INTEGER NOT NULL DEFAULT 0,
     description TEXT NOT NULL DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
+    is_featured INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
@@ -287,6 +289,9 @@ for (const [column, definition] of [
   if (!productColumns.some((existing) => existing.name === column)) {
     database.exec(`ALTER TABLE products ADD COLUMN ${column} ${definition}`)
   }
+}
+if (!productColumns.some((column) => column.name === 'is_featured')) {
+  database.exec('ALTER TABLE products ADD COLUMN is_featured INTEGER NOT NULL DEFAULT 0')
 }
 
 const orderColumns = database.pragma('table_info(orders)')
@@ -534,6 +539,7 @@ const verificationDuration = 24 * 60 * 60 * 1000
 const passwordResetDuration = 60 * 60 * 1000
 const sessionCookie = 'aureve_session'
 const adminSessionCookie = 'aureve_admin_session'
+const orderStatusCookie = 'aureve_order_status'
 const mailTransport = smtpHost
   ? nodemailer.createTransport({
     host: smtpHost,
@@ -565,13 +571,6 @@ app.use((request, response, next) => {
   next()
 })
 app.use(cookieParser())
-app.use((request, response, next) => {
-  response.setHeader('X-Content-Type-Options', 'nosniff')
-  response.setHeader('X-Frame-Options', 'SAMEORIGIN')
-  response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
-  response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
-  next()
-})
 const allowedRequestOrigins = new Set([
   appBaseUrl,
   ...(!production ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : []),
@@ -696,6 +695,15 @@ function issueSession(response, userId, cookieName = sessionCookie) {
     secure: production,
     maxAge: duration,
     path: '/',
+  })
+}
+
+function issueOrderStatusCookie(response, token) {
+  response.cookie(orderStatusCookie, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: production,
+    path: '/api',
   })
 }
 
@@ -1009,23 +1017,30 @@ app.post('/api/admin/uploads', requireAdmin, imageUpload.array('images', 5), asy
   response.status(201).json({ images: savedFiles.map(({ filename, file }) => ({ url: `/api/uploads/${filename}`, size: file.size })) })
 })
 
-function presentProduct(row) {
-  const stockBySize = Object.fromEntries(
+function presentProduct(row, { publicView = false } = {}) {
+  const numericStockBySize = Object.fromEntries(
     database.prepare('SELECT size, quantity FROM product_inventory WHERE product_id = ?').all(row.id)
       .map(({ size, quantity }) => [size, quantity]),
   )
   const product = {
     ...row,
     currencyCode: row.currency_code,
-    unitsSold: row.units_sold || 0,
+    unitsSold: publicView ? undefined : Number(row.units_sold ?? database.prepare(`
+      SELECT COALESCE(SUM(order_items.quantity), 0) AS unitsSold
+      FROM order_items JOIN orders ON orders.id = order_items.order_id
+      WHERE order_items.product_id = ?
+        AND orders.fulfillment_status != 'cancelled'
+        AND orders.payment_status != 'expired'
+    `).get(row.id).unitsSold),
     weightGrams: row.weight_grams,
     lengthCm: row.length_cm,
     widthCm: row.width_cm,
     heightCm: row.height_cm,
     sizes: JSON.parse(row.sizes),
     gallery: JSON.parse(row.gallery),
-    stockBySize,
+    stockBySize: numericStockBySize,
     isActive: Boolean(row.is_active),
+    isFeatured: Boolean(row.is_featured),
     currency_code: undefined,
     units_sold: undefined,
     weight_grams: undefined,
@@ -1033,10 +1048,22 @@ function presentProduct(row) {
     width_cm: undefined,
     height_cm: undefined,
     is_active: undefined,
+    is_featured: undefined,
     created_at: undefined,
     updated_at: undefined,
   }
   product.missingFields = getProductReadiness(product)
+  if (publicView) {
+    const publicProduct = { ...product }
+    for (const field of ['unitsSold', 'weightGrams', 'lengthCm', 'widthCm', 'heightCm']) {
+      delete publicProduct[field]
+    }
+    publicProduct.stockBySize = Object.fromEntries(Object.entries(numericStockBySize).map(([size, quantity]) => [
+      size,
+      quantity > 2 ? 'available' : quantity > 0 ? 'low' : 'out',
+    ]))
+    return publicProduct
+  }
   return product
 }
 
@@ -1078,7 +1105,12 @@ function validateProduct(input) {
       return { error: `${label} must be a whole number between 0 and ${maximum}.` }
     }
   }
-  return { value: { name, price, category, color, material, audience, sizes, gallery, description, weightGrams, lengthCm, widthCm, heightCm } }
+  return {
+    value: {
+      name, price, category, color, material, audience, sizes, gallery, description,
+      weightGrams, lengthCm, widthCm, heightCm, isFeatured: Number(input.isFeatured === true),
+    },
+  }
 }
 
 function validateArticle(input) {
@@ -1421,7 +1453,7 @@ app.post('/api/payments/webhook', asyncRoute(async (request, response) => {
 }))
 
 app.post('/api/order-status', orderStatusLimiter, (request, response) => {
-  const token = request.body?.token
+  const token = request.cookies[orderStatusCookie]
   if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) {
     return response.status(400).json({ error: 'A valid order status access token is required.' })
   }
@@ -1522,24 +1554,44 @@ app.patch('/api/admin/settings/contact', requireAdmin, (request, response) => {
 
 app.get('/api/products', (_request, response) => {
   const rows = database.prepare(`
-    SELECT products.*,
-      COALESCE((
-        SELECT SUM(order_items.quantity)
-        FROM order_items JOIN orders ON orders.id = order_items.order_id
-        WHERE order_items.product_id = products.id
-          AND orders.fulfillment_status != 'cancelled'
-          AND orders.payment_status != 'expired'
-      ), 0) AS units_sold
+    SELECT products.*
     FROM products WHERE products.is_active = 1 ORDER BY products.id
   `).all()
-  const products = rows.map(presentProduct)
+  const products = rows.map((row) => presentProduct(row, { publicView: true }))
     .filter((product) => product.missingFields.length === 0)
     .map((product) => {
-      const publicProduct = { ...product }
-      delete publicProduct.missingFields
-      return publicProduct
+      delete product.missingFields
+      return product
     })
   response.json({ products })
+})
+
+function getPublicSiteBaseUrl(request) {
+  return publicSiteUrl || appBaseUrl || `${request.protocol}://${request.get('host')}`
+}
+
+app.get('/sitemap.xml', (request, response) => {
+  const products = database.prepare(`
+    SELECT * FROM products WHERE is_active = 1 ORDER BY id
+  `).all().map((row) => presentProduct(row, { publicView: true }))
+    .filter((product) => product.missingFields.length === 0)
+  const baseUrl = getPublicSiteBaseUrl(request)
+  const productUrls = products.map(({ id }) => (
+    `  <url><loc>${baseUrl}/?product=${id}</loc></url>`
+  ))
+  response.type('application/xml').send([
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    `  <url><loc>${baseUrl}/</loc></url>`,
+    ...productUrls,
+    '</urlset>',
+    '',
+  ].join('\n'))
+})
+
+app.get('/robots.txt', (request, response) => {
+  const baseUrl = getPublicSiteBaseUrl(request)
+  response.type('text/plain').send(`User-agent: *\nAllow: /\nDisallow: /admin\n\nSitemap: ${baseUrl}/sitemap.xml\n`)
 })
 
 app.get('/api/journal', (_request, response) => {
@@ -1729,6 +1781,7 @@ app.post('/api/auth/logout', (request, response) => {
   const token = request.cookies[sessionCookie]
   if (token) database.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token))
   response.clearCookie(sessionCookie, { httpOnly: true, sameSite: 'lax', secure: production, path: '/' })
+  response.clearCookie(orderStatusCookie, { httpOnly: true, sameSite: 'lax', secure: production, path: '/api' })
   response.json({ success: true })
 })
 
@@ -1838,6 +1891,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
         ON product_inventory.product_id = order_items.product_id AND product_inventory.size = order_items.size
       WHERE order_items.order_id = ?
     `).all(existing.id)
+    if (existing.paymentMethod === 'midtrans') issueOrderStatusCookie(response, orderStatusToken)
     return response.status(201).json({
       order: {
         id: existing.id,
@@ -2078,6 +2132,7 @@ app.post('/api/checkout', checkoutLimiter, asyncRoute(async (request, response) 
       })
       database.prepare('UPDATE orders SET midtrans_redirect_url = ? WHERE id = ?')
         .run(redirectUrl, createdOrder.order.id)
+      issueOrderStatusCookie(response, orderStatusToken)
       return response.status(201).json({
         order: createdOrder.order,
         remainingStock: createdOrder.remainingStock,
@@ -2146,8 +2201,7 @@ app.get('/api/orders/:orderNumber/tracking', asyncRoute(async (request, response
     order = getOrderForTracking(orderNumber)
     if (!order || order.userId !== sessionUser.id) return response.status(404).json({ error: 'Pesanan tidak ditemukan.' })
   } else {
-    const bearer = request.get('Authorization') || ''
-    const token = bearer.match(/^Bearer ([a-f0-9]{64})$/i)?.[1]
+    const token = request.cookies[orderStatusCookie]
     if (!token) return response.status(401).json({ error: 'Token akses pesanan diperlukan.' })
     order = database.prepare(`
       SELECT id, order_number AS orderNumber, user_id AS userId,
@@ -2201,7 +2255,17 @@ app.delete('/api/favorites/:productId', requireUser, (request, response) => {
 })
 
 app.get('/api/admin/products', requireAdmin, (_request, response) => {
-  const rows = database.prepare('SELECT * FROM products ORDER BY updated_at DESC, id DESC').all()
+  const rows = database.prepare(`
+    SELECT products.*,
+      COALESCE((
+        SELECT SUM(order_items.quantity)
+        FROM order_items JOIN orders ON orders.id = order_items.order_id
+        WHERE order_items.product_id = products.id
+          AND orders.fulfillment_status != 'cancelled'
+          AND orders.payment_status != 'expired'
+      ), 0) AS units_sold
+    FROM products ORDER BY updated_at DESC, id DESC
+  `).all()
   response.json({ products: rows.map(presentProduct) })
 })
 
@@ -2213,10 +2277,10 @@ app.post('/api/admin/products', requireAdmin, (request, response) => {
     const insert = database.prepare(`
       INSERT INTO products (
         name, price, currency_code, category, color, material, audience, sizes, gallery, description,
-        weight_grams, length_cm, width_cm, height_cm
+        weight_grams, length_cm, width_cm, height_cm, is_featured
       ) VALUES (
         @name, @price, 'IDR', @category, @color, @material, @audience, @sizes, @gallery, @description,
-        @weightGrams, @lengthCm, @widthCm, @heightCm
+        @weightGrams, @lengthCm, @widthCm, @heightCm, @isFeatured
       )
     `).run({ ...product, sizes: JSON.stringify(product.sizes), gallery: JSON.stringify(product.gallery) })
     syncProductInventory(insert.lastInsertRowid, product.sizes)
@@ -2252,7 +2316,8 @@ app.patch('/api/admin/products/:id', requireAdmin, (request, response) => {
         UPDATE products SET name = @name, price = @price, currency_code = 'IDR', category = @category, color = @color,
           material = @material, audience = @audience, sizes = @sizes, gallery = @gallery,
           description = @description, weight_grams = @weightGrams, length_cm = @lengthCm,
-          width_cm = @widthCm, height_cm = @heightCm, updated_at = CURRENT_TIMESTAMP WHERE id = @id
+          width_cm = @widthCm, height_cm = @heightCm, is_featured = @isFeatured,
+          updated_at = CURRENT_TIMESTAMP WHERE id = @id
       `).run({ ...product, sizes: JSON.stringify(product.sizes), gallery: JSON.stringify(product.gallery), id: productId })
       syncProductInventory(productId, product.sizes)
     })()
@@ -2848,6 +2913,8 @@ if (shippingProvider === 'biteship') {
   }, shippingTrackingIntervalMinutes * 60 * 1000)
   shipmentTrackingSweep.unref()
 }
+
+app.use('/api', (request, response) => response.status(404).json({ error: 'Not found.' }))
 
 app.use((error, _request, response, next) => {
   if (response.headersSent) return next(error)
